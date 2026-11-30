@@ -31,6 +31,7 @@ from trd.services.engine import strategy_stats
 from trd.services.human import HumanService
 
 from .conftest import FakeProvider
+from .test_engine import make_bars, seed, uptrend
 from .test_engine_fills import _order, _snap
 from .test_engine_live import CAPITAL, MONDAY, _filled_position, _live, _names
 from .test_engine_outbox import _no_telegram
@@ -170,6 +171,44 @@ def test_the_fill_opens_a_human_position_the_engine_manages(engine, human, conn,
     assert human_cash is not None and human_cash.settled == HUMAN_CAPITAL - cost
     assert engine_cash is not None and engine_cash.settled == CAPITAL
     assert account is not None and account.settled == CAPITAL + HUMAN_CAPITAL - cost
+
+
+def _young(conn, provider, symbol: str, sessions: int) -> None:
+    """A recent listing: only its last `sessions` daily bars exist anywhere."""
+    bars = make_bars(uptrend())[-(sessions + 10) : -10]
+    provider.add_symbol(symbol, price=str(float(bars[-1].close)))
+    seed(conn, symbol, bars)
+
+
+def test_a_young_listing_is_sized_off_the_sessions_it_has(engine, human, conn, provider):
+    """SB-1919: ATR(14) needs 15 bars, which a week-old listing does not have and
+    no backfill can supply. The stop comes from ATR over what exists instead."""
+    _sleeve(engine, human, conn, provider, "AAA")
+    _young(conn, provider, "NEWCO", sessions=6)
+
+    result = human.buy("NEWCO", MONDAY)
+
+    intent = result.intent.intent
+    # Six stored sessions plus today's live bar = seven bars = ATR over six.
+    assert result.atr_sessions == 6
+    assert intent.atr_at_entry is not None and intent.atr_at_entry > 0
+    mult = D(str(engine.config().exit_params.get("stop_atr_mult", 2.0)))
+    expected = intent.ref_price - intent.atr_at_entry * mult
+    assert intent.stop_price is not None and abs(intent.stop_price - expected) < D("0.000001")
+    assert intent.target_price is not None and intent.target_price > intent.ref_price
+
+
+def test_a_listing_too_young_for_even_a_short_atr_is_refused(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    _young(conn, provider, "NEWCO", sessions=3)
+    with pytest.raises(TrdError, match="at least 5 sessions"):
+        human.buy("NEWCO", MONDAY)
+    assert OrderIntentRepo(conn).list_open(engine.account().id) == []
+
+
+def test_an_established_name_keeps_the_full_atr(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    assert human.buy("AAA", MONDAY).atr_sessions == 14
 
 
 def test_a_human_buy_is_refused_outside_the_session(engine, human, conn, provider):

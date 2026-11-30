@@ -58,7 +58,7 @@ from trd.services.dashboard import Dashboard, Holding
 from trd.services.dca_detail import PlanDetail
 from trd.services.dca_projection import BacktestResult, ForecastResult
 from trd.services.edge import EdgeGroup, EdgeReport, Measure
-from trd.services.engine import ScanResult
+from trd.services.engine import ATR_PERIOD, ScanResult
 from trd.services.engine_performance import EnginePerformance
 from trd.services.equity_curve import EquityCurve
 from trd.services.exit_whatif import WhatIfArm, WhatIfResult
@@ -4506,6 +4506,11 @@ def human_buy_lines(result: HumanBuy) -> list[str]:
         "[bold]approve it in your broker app[/bold]. Unplaced after 30 minutes it goes "
         "stale and is withheld.",
     ]
+    if result.atr_sessions < ATR_PERIOD:
+        lines.append(
+            f"[yellow]Young listing: the stop is sized off ATR over {result.atr_sessions} "
+            f"sessions, not {ATR_PERIOD} — a short, noisy average.[/yellow]"
+        )
     if result.backfilled:
         lines.append(f"[dim]Pulled {result.backfilled} bars of history for {result.symbol}.[/dim]")
     return lines

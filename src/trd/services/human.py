@@ -42,12 +42,16 @@ from trd.models import (
     is_human,
 )
 from trd.providers.base import MarketDataProvider
-from trd.services.engine import EngineService, plan_entry
+from trd.services.engine import ATR_PERIOD, EngineService, plan_entry
 from trd.services.sync import SyncService
 from trd.timeframes import SESSION_OPEN_MINUTE
 
 # Daily bars a human buy needs before it can size a stop: ATR(14) wants 15.
-MIN_BARS = 15
+MIN_BARS = ATR_PERIOD + 1
+# A young listing (SB-1919) has fewer: its stop is sized from ATR over the
+# sessions it has, never fewer than this many. Below it one wild opening bar
+# would be most of the average and the stop would be a guess.
+YOUNG_MIN_ATR_SESSIONS = 5
 # What a name with too little history gets pulled, in years — the same depth
 # 'trd engine add' pulls, so the exit rules have their lookbacks.
 BACKFILL_YEARS = 2
@@ -83,6 +87,8 @@ class HumanBuy(BaseModel):
     size: Decimal
     buying_power: Decimal
     backfilled: int = 0
+    # Sessions the stop's ATR was taken over: 14, or fewer for a young listing.
+    atr_sessions: int = ATR_PERIOD
 
 
 class HumanService:
@@ -290,7 +296,18 @@ class HumanService:
         if quote is None:
             raise TrdError(f"No quote for {instrument.symbol} — try again in a moment.")
         bars = source.with_live_bar(stored, quote, at)
-        plan, skip = plan_entry(bars, sleeve.size, config.exit_params, SizingMode.EXPOSURE)
+        # Wilder's ATR over N sessions needs N + 1 bars (the first true range
+        # reads the close before it). A listing too young for 14 gets what it has.
+        atr_sessions = min(ATR_PERIOD, len(bars) - 1)
+        if atr_sessions < YOUNG_MIN_ATR_SESSIONS:
+            raise TrdError(
+                f"{instrument.symbol}: {len(bars)} session(s) of history — a stop needs "
+                f"ATR over at least {YOUNG_MIN_ATR_SESSIONS} sessions "
+                f"({YOUNG_MIN_ATR_SESSIONS + 1} bars). Try again in a few sessions."
+            )
+        plan, skip = plan_entry(
+            bars, sleeve.size, config.exit_params, SizingMode.EXPOSURE, atr_period=atr_sessions
+        )
         if plan is None:
             raise TrdError(f"{instrument.symbol}: {skip or 'cannot be sized'}.")
         price = bars[-1].close
@@ -320,6 +337,7 @@ class HumanService:
             size=sleeve.size,
             buying_power=cash.buying_power,
             backfilled=backfilled,
+            atr_sessions=atr_sessions,
         )
 
     def let_run(self, symbol: str, at: datetime, on: bool = True) -> bool:
