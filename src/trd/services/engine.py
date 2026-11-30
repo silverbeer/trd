@@ -337,6 +337,11 @@ def trail_fields(exit_params: dict[str, float]) -> dict[str, Decimal]:
     }
 
 
+# The ATR every stop is sized from. A human buy of a young listing may use fewer
+# sessions (`trd.services.human.YOUNG_MIN_ATR_SESSIONS`); nothing else does.
+ATR_PERIOD = 14
+
+
 def stop_distance(atr: Decimal, exit_params: dict[str, float]) -> Decimal:
     """How far below the entry the initial stop sits: ATR times the configured
     multiple, which is also 1R.
@@ -369,8 +374,12 @@ def plan_entry(
     position_size: Decimal,
     exit_params: dict[str, float],
     sizing_mode: SizingMode = SizingMode.EXPOSURE,
+    atr_period: int = ATR_PERIOD,
 ) -> tuple[EntryPlan | None, str | None]:
     """Quantity, initial stop and target for an entry at the last bar's close.
+
+    `atr_period` is 14 everywhere but a human buy of a name too young to have 15
+    bars (SB-1919), which sizes its stop off the sessions it has.
 
     Shared by the live engine and the backtest so their fills cannot drift apart.
     Returns (plan, skip_reason); both None when the numbers refuse without a story
@@ -391,7 +400,7 @@ def plan_entry(
     price = bars[-1].close
     if price <= 0:
         return None, None
-    atr = last(indicator("atr", bars, period=14)["value"])
+    atr = last(indicator("atr", bars, period=atr_period)["value"])
     if atr is None or atr <= 0:
         return None, "no ATR yet — cannot size the stop"
     atr_dec = Decimal(str(atr))
