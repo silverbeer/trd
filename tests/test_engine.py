@@ -1,8 +1,10 @@
+import json
 import math
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from decimal import Decimal
+from typing import ClassVar
 
 import duckdb
 import pytest
@@ -10,12 +12,13 @@ import pytest
 from trd.engine import EXIT_RULES
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine import exits as exit_rules
-from trd.engine.base import StrategyContext, last_closed
+from trd.engine.base import StrategyContext, StrategySignal, last_closed
 from trd.errors import TrdError
 from trd.models import (
     AccountType,
     DailyBar,
     EarningsDate,
+    EngineMode,
     EnginePosition,
     InstrumentInfo,
     IntradayBar,
@@ -1882,3 +1885,970 @@ def test_a_day_trade_from_an_earlier_session_is_closed_on_sight():
         )
         is None
     )
+
+
+# ------------------------------------------------------------ rotation (SB-1941)
+
+
+class _Marked:
+    """Fires on the forming bar's volume, which a daily scan takes from the quote:
+    a quote with volume 7 signals strongly (0.9), 8 at a middling 0.5, anything
+    else not at all. Lets a test say which name signals on which pass."""
+
+    key = "marked"
+    name = "Marked"
+    description = "fires on a marker volume (tests only)"
+    SCORES: ClassVar[dict[int, float]] = {7: 0.9, 8: 0.5}
+
+    def warmup_bars(self, timeframe: str = DAILY) -> int:
+        return 15
+
+    def warmup_daily(self, timeframe: str = DAILY) -> int:
+        return 0
+
+    def evaluate(self, ctx: StrategyContext) -> StrategySignal | None:
+        score = self.SCORES.get(ctx.bars[-1].volume or 0)
+        if score is None:
+            return None
+        return StrategySignal(strategy="marked", score=score, reason=f"marked at {score}")
+
+
+# Pinned mid-session, never the wall clock (SB-1825). Tuesday the holdings are
+# bought at 100.2; Wednesday a strong name signals on a full book.
+ROT_BUY = datetime(2024, 9, 3, 11, 0)
+ROT_SWAP = datetime(2024, 9, 4, 11, 0)
+ROT_STORED_TO = date(2024, 9, 2)
+
+
+def _flat(price: float, last: date = ROT_STORED_TO, n: int = 30) -> list[DailyBar]:
+    """A flat series with a two-dollar range: ATR ~2, so a 2 x ATR stop sits ~4 below."""
+    value = Decimal(str(price))
+    return [
+        DailyBar(
+            date=last - timedelta(days=n - 1 - i),
+            open=value,
+            high=value + 1,
+            low=value - 1,
+            close=value,
+            volume=1_000,
+        )
+        for i in range(n)
+    ]
+
+
+def _day(when: date, close: str, volume: int = 1_000, high: str | None = None) -> DailyBar:
+    """One settled daily bar closing at `close`, a dollar either side unless
+    `high` says how far it ran intraday."""
+    value = Decimal(close)
+    return DailyBar(
+        date=when,
+        open=value,
+        high=Decimal(high) if high else value + 1,
+        low=value - 1,
+        close=value,
+        volume=volume,
+    )
+
+
+def _spy(last: date = date(2024, 9, 3), rising: bool = True, n: int = 150) -> list[DailyBar]:
+    """SPY ending on `last`: a steady climb sits above its 100-day, a slide below."""
+    step = 1.0 if rising else -1.0
+    return [
+        DailyBar(
+            date=last - timedelta(days=n - 1 - i),
+            open=Decimal(str(c)),
+            high=Decimal(str(c)),
+            low=Decimal(str(c)),
+            close=Decimal(str(c)),
+            volume=1_000,
+        )
+        for i, c in enumerate(400.0 + step * k for k in range(n))
+    ]
+
+
+def _rotation_engine(
+    engine,
+    provider,
+    conn,
+    monkeypatch,
+    *,
+    holdings: tuple[str, ...] = ("COLD",),
+    strong: tuple[str, ...] = ("HOT",),
+    spy: list[DailyBar] | None = None,
+    buy_at: datetime = ROT_BUY,
+    capital: Decimal | None = None,
+    mode: EngineMode = EngineMode.PAPER,
+    **params: float,
+) -> None:
+    """A paper engine whose book is full of `holdings`, bought at 100.2 on
+    `buy_at` off a 0.5 signal; `strong` names are quiet until the swap day.
+    Rotation is on at 0.5. `spy` defaults to a rising series through Tuesday."""
+    monkeypatch.setitem(STRATEGIES, "marked", _Marked())
+    for symbol in holdings:
+        seed(conn, symbol, _flat(100.0))
+    for symbol in strong:
+        seed(conn, symbol, _flat(50.0))
+    seed(conn, "SPY", _spy() if spy is None else spy)
+    engine.init(
+        symbols=[*holdings, *strong],
+        strategies=["marked"],
+        position_size=Decimal("1000"),
+        max_positions=len(holdings),
+        exit_params={"rotate_min_score": 0.5, **params},
+        capital=capital,
+    )
+    for symbol in holdings:
+        provider.add_symbol(symbol, price="100.2", volume=8)
+    for symbol in strong:
+        provider.add_symbol(symbol, price="50.1")
+    bought = engine.scan(at=buy_at)
+    assert sorted(f.symbol for f in bought.opened) == sorted(holdings)
+
+
+def _swap_day(provider, marks: dict[str, str], strong: tuple[str, ...] = ("HOT",)) -> None:
+    """Wednesday's quotes: each holding at its mark (no signal), each strong name
+    signalling at 0.9."""
+    for symbol, price in marks.items():
+        provider.add_symbol(symbol, price=price)
+    for symbol in strong:
+        provider.add_symbol(symbol, price="50.2", volume=7)
+
+
+def _rotation_skips(result) -> list[str]:
+    return [s for s in result.skipped if s.startswith("rotation:")]
+
+
+def test_a_paper_scan_rotates_the_coldest_holding_for_the_top_candidate(
+    engine, provider, conn, monkeypatch
+):
+    from trd.services.engine import scan_events
+
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), strong=("HOT1", "HOT2")
+    )
+    _swap_day(provider, {"COLD1": "100.1", "COLD2": "99.5"}, strong=("HOT1", "HOT2"))
+    result = engine.scan(at=ROT_SWAP)
+
+    # COLD2 is the colder of the two; only the TOP candidate takes the freed slot.
+    assert [(f.symbol, f.rule) for f in result.closed] == [("COLD2", "rotate")]
+    assert "rotated out at" in result.closed[0].reason
+    assert "for HOT1 (score 0.90 vs entry 0.50)" in result.closed[0].reason
+    assert [f.symbol for f in result.opened] == ["HOT1"]
+    assert result.rotation is not None
+    assert result.rotation.sold == "COLD2" and result.rotation.bought_for == "HOT1"
+    assert result.rotation.score == 0.9 and result.rotation.entry_score == 0.5
+    assert result.rotation.sold_r < 0
+    assert _rotation_skips(result) == []
+    # HOT2 fired too and stays recorded, unacted.
+    assert {(s.symbol, s.acted) for s in result.signals} == {("HOT1", True), ("HOT2", False)}
+
+    held = sorted(r.instrument.symbol for r in engine.position_rows(open_only=True))
+    assert held == ["COLD1", "HOT1"]
+    (closed,) = engine.positions.list_closed(engine.account().id)
+    assert closed[1].symbol == "COLD2" and closed[0].exit_rule == "rotate"
+    sides = [t.side for t in TransactionRepo(conn).list_chronological(engine.account().id)]
+    assert sides == ["buy", "buy", "sell", "buy"]
+
+    (event,) = [e for e in scan_events(result) if e["ev"] == "rotate"]
+    assert event["sold"] == "COLD2" and event["bought_for"] == "HOT1"
+
+
+def test_rotation_is_off_by_default(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch, rotate_min_score=0.0)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == [] and result.opened == []
+    assert result.rotation is None
+    assert _rotation_skips(result) == []
+
+
+def test_rotation_happens_once_a_session(engine, provider, conn, monkeypatch):
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), strong=("HOT1", "HOT2")
+    )
+    _swap_day(provider, {"COLD1": "100.1", "COLD2": "99.5"}, strong=("HOT1", "HOT2"))
+    assert engine.scan(at=ROT_SWAP).rotation is not None
+
+    # HOT2 is still the top unacted signal and COLD1 still eligible: no second swap.
+    again = engine.scan(at=ROT_SWAP.replace(hour=12))
+    assert again.closed == [] and again.opened == []
+    assert _rotation_skips(again) == [
+        "rotation: none for HOT2 (score 0.90) — already rotated today (once a session)"
+    ]
+
+
+def test_no_rotation_before_rotate_after_minutes(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    _swap_day(provider, {"COLD": "100.1"})
+    early = engine.scan(at=ROT_SWAP.replace(hour=10, minute=15))
+    assert early.closed == [] and early.rotation is None
+    assert _rotation_skips(early) == ["rotation: none for HOT (score 0.90) — not before 10:30"]
+
+
+def test_no_rotation_below_the_score_and_no_skip_line(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch, rotate_min_score=0.95)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == [] and _rotation_skips(result) == []
+
+
+@pytest.mark.parametrize(
+    ("spy", "why"),
+    [
+        (_spy(rising=False), "market not green on the last close"),
+        ([], "no settled SPY bars"),
+        # Newest bar seven days before the swap: the sync has stopped.
+        (_spy(last=date(2024, 8, 28)), "too stale"),
+    ],
+)
+def test_no_rotation_unless_the_market_is_green(engine, provider, conn, monkeypatch, spy, why):
+    _rotation_engine(engine, provider, conn, monkeypatch, spy=spy)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == [] and result.opened == [] and result.rotation is None
+    (line,) = _rotation_skips(result)
+    assert why in line
+
+
+def test_rotation_ignores_todays_spy_bar(engine, provider, conn, monkeypatch):
+    """Mid-session, today's daily bar is a close that has not happened. A crash
+    stored for it (a sync run after the bell on a bad day, a bad print) must not
+    decide a swap made at 11:00 on yesterday's close."""
+    crash = DailyBar(
+        date=ROT_SWAP.date(),
+        open=Decimal("1"),
+        high=Decimal("1"),
+        low=Decimal("1"),
+        close=Decimal("1"),
+        volume=1_000,
+    )
+    _rotation_engine(engine, provider, conn, monkeypatch, spy=[*_spy(), crash])
+    _swap_day(provider, {"COLD": "100.1"})
+    assert engine.scan(at=ROT_SWAP).rotation is not None
+
+
+def test_rotation_never_sells_a_holding_at_its_high(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    _swap_day(provider, {"COLD": "100.3"})  # above the 100.2 it was bought at
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == []
+    assert _rotation_skips(result) == [
+        "rotation: none for HOT (score 0.90) — no eligible holding to sell"
+    ]
+
+
+def test_rotation_never_sells_a_holding_bought_this_session(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch, buy_at=ROT_SWAP.replace(hour=10))
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == []
+    assert "no eligible holding" in _rotation_skips(result)[0]
+
+
+def test_rotation_never_sells_a_let_run_position(engine, provider, conn, monkeypatch):
+    from trd.repos.engine import LetRunRepo
+
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    (row,) = engine.position_rows(open_only=True)
+    LetRunRepo(conn).set(row.position.id, ROT_BUY)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == []
+    assert "no eligible holding" in _rotation_skips(result)[0]
+
+
+def test_rotation_never_sells_a_human_slot(engine, provider, conn, monkeypatch):
+    """A human pick is the owner's: the engine neither counts it as one of its
+    slots nor sells it to make room. COLD2 is colder, and human, so COLD1 goes."""
+    from trd.models.engine import HUMAN_STRATEGY
+
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), strong=("HOT",)
+    )
+    cold2 = next(
+        r.position for r in engine.position_rows(open_only=True) if r.instrument.symbol == "COLD2"
+    )
+    conn.execute("UPDATE engine_position SET strategy = ? WHERE id = ?", [HUMAN_STRATEGY, cold2.id])
+    # One engine slot, held by COLD1: the book is full without the human slot.
+    conn.execute("UPDATE engine_config SET max_positions = 1")
+    _swap_day(provider, {"COLD1": "100.1", "COLD2": "99.0"})
+    result = engine.scan(at=ROT_SWAP)
+    assert [(f.symbol, f.rule) for f in result.closed] == [("COLD1", "rotate")]
+    assert [f.symbol for f in result.opened] == ["HOT"]
+    held = sorted(r.instrument.symbol for r in engine.position_rows(open_only=True))
+    assert held == ["COLD2", "HOT"]
+
+
+def test_rotation_needs_the_margin_over_the_holdings_entry_score(
+    engine, provider, conn, monkeypatch
+):
+    # 0.9 against COLD's 0.5 entry is a 0.4 margin: asking 0.5 keeps COLD.
+    _rotation_engine(engine, provider, conn, monkeypatch, rotate_margin=0.5)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == []
+    assert "no eligible holding" in _rotation_skips(result)[0]
+
+
+@pytest.mark.parametrize(("max_r", "rotates"), [(0.25, False), (0.5, True)])
+def test_rotation_leaves_a_holding_above_max_r(engine, provider, conn, monkeypatch, max_r, rotates):
+    _rotation_engine(engine, provider, conn, monkeypatch, rotate_max_r=max_r)
+    # It closed at 105 on Tuesday and slipped back to 101.5: off its closing
+    # high, up ~+0.3R.
+    seed(conn, "COLD", [_day(ROT_BUY.date(), "105")])
+    _swap_day(provider, {"COLD": "101.5"})
+    result = engine.scan(at=ROT_SWAP)
+    assert (result.rotation is not None) is rotates
+    if rotates:
+        assert result.rotation is not None and 0.25 < result.rotation.sold_r < 0.5
+
+
+def test_rotation_refuses_a_sale_the_replacement_cannot_follow_under_t1(
+    engine, provider, conn, monkeypatch
+):
+    """Capital 1,100: Tuesday's buy leaves ~100 settled. COLD's proceeds settle
+    Thursday, so without a bridge HOT cannot be paid for — and then COLD must
+    not be sold either: a sale justified by HOT alone, with HOT never bought,
+    is a worse exit and an empty slot."""
+    _rotation_engine(engine, provider, conn, monkeypatch, capital=Decimal("1100"))
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == [] and result.opened == [] and result.rotation is None
+    (line,) = _rotation_skips(result)
+    assert "unaffordable" in line and "COLD's sale pending (T+1)" in line
+    assert [r.instrument.symbol for r in engine.position_rows(open_only=True)] == ["COLD"]
+
+
+def test_rotation_with_a_bridge_sells_and_buys(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch, capital=Decimal("1100"))
+    engine.set_bridge(Decimal("1000"))
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert [(f.symbol, f.rule) for f in result.closed] == [("COLD", "rotate")]
+    assert [f.symbol for f in result.opened] == ["HOT"]
+
+
+def test_a_dry_run_scan_never_rotates(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(paper=False, at=ROT_SWAP)
+    assert result.closed == [] and result.rotation is None
+    assert [r.instrument.symbol for r in engine.position_rows(open_only=True)] == ["COLD"]
+
+
+def test_a_live_engine_never_rotates_in_this_ticket(engine, provider, conn, monkeypatch):
+    """SB-1949 writes the live sell. Until then a live engine with the knob set
+    (a stored bag from before init refused it) leaves its book alone and writes
+    no rotate intent."""
+    from trd.repos.engine import OrderIntentRepo
+
+    monkeypatch.setitem(STRATEGIES, "marked", _Marked())
+    seed(conn, "COLD", _flat(100.0))
+    seed(conn, "HOT", _flat(50.0))
+    seed(conn, "SPY", _spy())
+    provider.add_symbol("COLD", price="100.2")
+    provider.add_symbol("HOT", price="50.1")
+    engine.init(
+        account_name="brokerage",
+        symbols=["COLD", "HOT"],
+        strategies=["marked"],
+        position_size=Decimal("100"),
+        max_positions=1,
+        capital=Decimal("1000"),
+        mode=EngineMode.LIVE,
+    )
+    # init and config set refuse it on live now; a home configured before that
+    # can still carry it in the stored bag.
+    conn.execute(
+        "UPDATE engine_config SET exit_params = ?",
+        [json.dumps({**engine.config().exit_params, "rotate_min_score": 0.5})],
+    )
+    instrument = InstrumentRepo(conn).get_by_symbol("COLD")
+    assert instrument is not None
+    signal = engine.signals.insert(
+        run_id=None,
+        instrument_id=instrument.id,
+        strategy="marked",
+        bar_ts=datetime(2024, 9, 3),
+        fired_at=ROT_BUY,
+        price=Decimal("100.2"),
+        score=0.5,
+        reason="marked at 0.5",
+    )
+    engine.positions.open(
+        account_id=engine.account().id,
+        instrument_id=instrument.id,
+        signal_id=signal.id,
+        strategy="marked",
+        opened_at=ROT_BUY,
+        entry_price=Decimal("100.2"),
+        quantity=Decimal("1"),
+        stop_price=Decimal("96.2"),
+        target_price=Decimal("108.2"),
+        atr_at_entry=Decimal("2"),
+        last_bar_date=date(2024, 9, 3),
+    )
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.rotation is None and result.closed == []
+    assert _rotation_skips(result) == []
+    intents = [i for i, _ in OrderIntentRepo(conn).list_for(engine.account().id)]
+    assert not any(i.rule == "rotate" for i in intents)
+    assert [r.instrument.symbol for r in engine.position_rows(open_only=True)] == ["COLD"]
+    assert engine.status().rotate_min_score == 0.5  # shown, and flagged inactive by render
+
+
+def test_status_shows_the_rotation_and_todays_swap(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    status = engine.status()
+    assert status.rotate_min_score == 0.5 and status.rotated_today is None
+
+    # A rotation closed today (the swap fixtures are pinned to 2024, status reads
+    # the wall clock): recorded the way the scan books one.
+    (row,) = engine.position_rows(open_only=True)
+    engine.positions.close(
+        row.position.id, mid_session(), Decimal("100.1"), "rotated out at -0.03R for HOT", "rotate"
+    )
+    status = engine.status()
+    assert status.rotated_today == "COLD: rotated out at -0.03R for HOT"
+
+    from trd.cli.render import engine_status_renderables
+
+    text = "".join(_render(r) for r in engine_status_renderables(status))
+    assert "on — a full book swaps its coldest holding for a signal scoring ≥ 0.5" in text
+    assert "rotated today" in text and "COLD: rotated out at -0.03R for HOT" in text
+    live = status.model_copy(update={"mode": EngineMode.LIVE})
+    text = "".join(_render(r) for r in engine_status_renderables(live))
+    assert "NOT active" in text and "SB-1949" in text
+
+
+def test_the_scan_and_the_backtest_rotate_out_the_same_holding(engine, provider, conn, monkeypatch):
+    """Parity (daily walk): the same book through `simulate` and through the paper
+    scan sells the same holding for the same name. Both read a green SPY — the
+    daily backtest on today's close, the scan on yesterday's — so the market
+    check agrees; the holding is chosen by the shared `rotation_rule`/`coldest`."""
+    from trd.engine.exits import DEFAULT_EXIT_PARAMS
+    from trd.services.backtest import simulate
+
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), strong=("HOT",)
+    )
+    _swap_day(provider, {"COLD1": "100.1", "COLD2": "99.5"})
+    scanned = engine.scan(at=ROT_SWAP)
+    assert scanned.rotation is not None
+
+    def day(when: date, price: str, volume: int) -> DailyBar:
+        value = Decimal(price)
+        return DailyBar(
+            date=when, open=value, high=value + 1, low=value - 1, close=value, volume=volume
+        )
+
+    tue, wed = ROT_BUY.date(), ROT_SWAP.date()
+    book = {
+        "COLD1": [*_flat(100.0), day(tue, "100.2", 8), day(wed, "100.1", 1_000)],
+        "COLD2": [*_flat(100.0), day(tue, "100.2", 8), day(wed, "99.5", 1_000)],
+        "HOT": [*_flat(50.0), day(tue, "50.1", 1_000), day(wed, "50.2", 7)],
+    }
+    replayed = simulate(
+        book,
+        strategies=["marked"],
+        position_size=Decimal("1000"),
+        max_positions=2,
+        exit_params={**DEFAULT_EXIT_PARAMS, "rotate_min_score": 0.5},
+        regime_bars={"SPY": _spy(last=wed)},
+    )
+    assert replayed.rotations == 1
+    (swap,) = [t for t in replayed.trades if t.rule == "rotate"]
+    assert swap.symbol == scanned.rotation.sold == "COLD2"
+    assert f"for {scanned.rotation.bought_for}" in swap.exit_reason
+
+
+# ------------------------------------------------ rotation (SB-1941): QE gaps
+
+
+def _vix(closes: list[str], last: date = date(2024, 9, 3)) -> list[DailyBar]:
+    """^VIX closes ending on `last`, one per calendar day."""
+    n = len(closes)
+    return [
+        DailyBar(
+            date=last - timedelta(days=n - 1 - i),
+            open=Decimal(c),
+            high=Decimal(c),
+            low=Decimal(c),
+            close=Decimal(c),
+            volume=0,
+        )
+        for i, c in enumerate(closes)
+    ]
+
+
+@pytest.mark.parametrize(("budget", "rotates"), [(0, True), (2, True), (1, False)])
+def test_a_spent_entry_budget_is_not_a_full_book(
+    engine, provider, conn, monkeypatch, budget, rotates
+):
+    """The book is full (COLD from Tuesday, NEW from 10:45 today). With the
+    session's budget spent, a rotation would sell COLD for an entry the budget
+    then refuses — so none is attempted, and no rotation line is written. With
+    room in the budget (or none set) the same book rotates COLD."""
+    _rotation_engine(engine, provider, conn, monkeypatch, strong=("HOT", "NEW"))
+    conn.execute("UPDATE engine_config SET max_positions = 2")
+    provider.add_symbol("NEW", price="50.2", volume=8)
+    morning = engine.scan(at=ROT_SWAP.replace(hour=10, minute=45))
+    assert [f.symbol for f in morning.opened] == ["NEW"]
+
+    conn.execute("UPDATE engine_config SET max_entries_per_day = ?", [budget])
+    _swap_day(provider, {"COLD": "100.1", "NEW": "50.15"})
+    result = engine.scan(at=ROT_SWAP)
+    if rotates:
+        assert [(f.symbol, f.rule) for f in result.closed] == [("COLD", "rotate")]
+        assert [f.symbol for f in result.opened] == ["HOT"]
+    else:
+        assert result.closed == [] and result.opened == [] and result.rotation is None
+        assert _rotation_skips(result) == []
+        assert any(s.startswith("entry budget spent") for s in result.skipped)
+        held = sorted(r.instrument.symbol for r in engine.position_rows(open_only=True))
+        assert held == ["COLD", "NEW"]
+
+
+def test_no_rotation_for_a_top_candidate_an_exit_just_closed(engine, provider, conn, monkeypatch):
+    """DROP is stopped out on this pass and signals 0.9 on the same bar, tied
+    with HOT and first by symbol. The book is still full (max lowered to 1 with
+    COLD left), but the rotation must not sell COLD for a name it just sold —
+    and must not quietly fall through to HOT either: the top candidate alone
+    justifies a swap."""
+    _rotation_engine(engine, provider, conn, monkeypatch, holdings=("COLD", "DROP"))
+    conn.execute("UPDATE engine_config SET max_positions = 1")
+    provider.add_symbol("COLD", price="100.1")
+    provider.add_symbol("DROP", price="90", volume=7)
+    provider.add_symbol("HOT", price="50.2", volume=7)
+    result = engine.scan(at=ROT_SWAP)
+    assert [(f.symbol, f.rule) for f in result.closed] == [("DROP", "stop")]
+    assert result.opened == [] and result.rotation is None
+    assert _rotation_skips(result) == [
+        "rotation: none for DROP (score 0.90) — an exit closed it on this bar"
+    ]
+    assert [r.instrument.symbol for r in engine.position_rows(open_only=True)] == ["COLD"]
+
+
+def test_rotation_never_sells_a_holding_a_rule_trimmed_this_pass(
+    engine, provider, conn, monkeypatch
+):
+    """COLD1 is the colder holding, but scale_out just sold part of it on this
+    pass: it has exited once already, so the rotation takes COLD2 instead."""
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), scale_out_pct=50
+    )
+    # A target COLD1 crosses at 99.5, while its R stays below rotate_max_r.
+    conn.execute(
+        "UPDATE engine_position SET target_price = 99.0 WHERE instrument_id = "
+        "(SELECT id FROM instrument WHERE symbol = 'COLD1')"
+    )
+    _swap_day(provider, {"COLD1": "99.5", "COLD2": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert [(f.symbol, f.rule) for f in result.closed] == [
+        ("COLD1", "scale_out"),
+        ("COLD2", "rotate"),
+    ]
+    assert result.rotation is not None and result.rotation.sold == "COLD2"
+    held = sorted(r.instrument.symbol for r in engine.position_rows(open_only=True))
+    assert held == ["COLD1", "HOT"]
+
+
+@pytest.mark.parametrize("margin", [None, 0.0])
+def test_a_holding_with_no_entry_signal_cannot_be_outscored(
+    engine, provider, conn, monkeypatch, margin
+):
+    """No signal row means no entry score: fail closed, whatever the margin."""
+    params = {} if margin is None else {"rotate_margin": margin}
+    _rotation_engine(engine, provider, conn, monkeypatch, **params)
+    conn.execute("UPDATE engine_position SET signal_id = NULL")
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == [] and result.rotation is None
+    assert _rotation_skips(result) == [
+        "rotation: none for HOT (score 0.90) — no eligible holding to sell"
+    ]
+
+
+def test_rotation_never_sells_a_holding_with_no_fresh_print(engine, provider, conn, monkeypatch):
+    """COLD1's quote still reads the stored close (100.0): no print to sell at,
+    so the warmer COLD2 goes even though COLD1 would be colder."""
+    _rotation_engine(engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"))
+    _swap_day(provider, {"COLD1": "100.0", "COLD2": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.rotation is not None and result.rotation.sold == "COLD2"
+
+
+@pytest.mark.parametrize(
+    ("vix", "why"),
+    [
+        (None, "^VIX is not registered, so the market is never green — run 'trd engine init'"),
+        ([], "no settled ^VIX bars"),
+        (_vix(["20"] * 5, last=date(2024, 8, 28)), "too stale"),
+        # Yesterday 40 (above 30); today's stored bar 20 is the entry gate's,
+        # never the rotation's — a close that has not happened yet.
+        ([*_vix(["20", "40"]), *_vix(["20"], last=date(2024, 9, 4))], "VIX at or below 30"),
+        (_vix(["40", "20"]), None),
+    ],
+)
+def test_rotation_reads_vix_only_with_a_ceiling_set(engine, provider, conn, monkeypatch, vix, why):
+    _rotation_engine(engine, provider, conn, monkeypatch, regime_vix_max=30)
+    if vix is not None:
+        seed(conn, "^VIX", vix)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    if why is None:
+        assert result.rotation is not None and result.rotation.sold == "COLD"
+    else:
+        assert result.closed == [] and result.rotation is None
+        (line,) = _rotation_skips(result)
+        assert why in line
+
+
+def test_a_stale_vix_is_irrelevant_without_a_ceiling(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    seed(conn, "^VIX", _vix(["80"] * 5, last=date(2024, 8, 1)))
+    _swap_day(provider, {"COLD": "100.1"})
+    assert engine.scan(at=ROT_SWAP).rotation is not None
+
+
+def test_rotate_regime_sma_zero_needs_no_spy(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch, spy=[], rotate_regime_sma=0)
+    _swap_day(provider, {"COLD": "100.1"})
+    assert engine.scan(at=ROT_SWAP).rotation is not None
+
+
+@pytest.mark.parametrize(
+    ("last", "rotates"), [(date(2024, 8, 30), True), (date(2024, 8, 29), False)]
+)
+def test_the_market_check_age_limit_is_five_calendar_days(
+    engine, provider, conn, monkeypatch, last, rotates
+):
+    from trd.services.engine import ROTATE_MARKET_MAX_AGE_DAYS
+
+    assert (ROT_SWAP.date() - date(2024, 8, 30)).days == ROTATE_MARKET_MAX_AGE_DAYS
+    _rotation_engine(engine, provider, conn, monkeypatch, spy=_spy(last=last))
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert (result.rotation is not None) is rotates
+    if not rotates:
+        (line,) = _rotation_skips(result)
+        assert "SPY's newest bar is 2024-08-29 (6 days old)" in line
+
+
+def test_the_rotate_event_and_the_telegram_close(engine, provider, conn, monkeypatch):
+    from trd.notify.messages import close_message, scan_messages
+    from trd.services.engine import scan_events
+
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.rotation is not None
+
+    events = scan_events(result)
+    kinds = [e["ev"] for e in events]
+    # closes -> rotate -> opens
+    assert kinds.index("rotate") == kinds.index("close") + 1
+    assert kinds.index("open") == kinds.index("rotate") + 1
+    (event,) = [e for e in events if e["ev"] == "rotate"]
+    assert set(event) == {"ev", "ts", "sold", "sold_r", "bought_for", "score", "entry_score"}
+    assert event["ts"] == ROT_SWAP.isoformat()
+    assert event["sold"] == "COLD" and event["bought_for"] == "HOT"
+    assert isinstance(event["sold_r"], float) and event["sold_r"] < 0
+    assert event["sold_r"] == float(result.rotation.sold_r)
+    assert event["score"] == 0.9 and event["entry_score"] == 0.5
+
+    (fill,) = result.closed
+    text = close_message(fill, "swing")
+    assert "COLD — ROTATED OUT" in text.splitlines()[0]
+    assert "Rotation" in text  # the rule's display name, not the raw key
+    assert "for HOT (score 0.90 vs entry 0.50)" in text
+    # The close is told before the entry it made room for.
+    messages = scan_messages(result, "swing")
+    assert "ROTATED OUT" in messages[0] and "HOT" in messages[1]
+
+    # No rotation, no event.
+    quiet = result.model_copy(update={"rotation": None})
+    assert not any(e["ev"] == "rotate" for e in scan_events(quiet))
+
+
+def test_count_closed_on_counts_one_account_one_session_one_rule(
+    engine, provider, conn, monkeypatch
+):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    _swap_day(provider, {"COLD": "100.1"})
+    assert engine.scan(at=ROT_SWAP).rotation is not None
+
+    account = engine.account().id
+    other = AccountRepo(conn).create("other-sim", AccountType.SIMULATION).id
+    wed, tue = ROT_SWAP.date(), ROT_BUY.date()
+    assert engine.positions.count_closed_on(account, wed, "rotate") == 1
+    assert engine.positions.count_closed_on(account, tue, "rotate") == 0
+    assert engine.positions.count_closed_on(account, wed + timedelta(days=1), "rotate") == 0
+    assert engine.positions.count_closed_on(account, wed, "stop") == 0
+    assert engine.positions.count_closed_on(other, wed, "rotate") == 0
+    # The next session may rotate again: the once-a-session count starts over.
+    assert engine.positions.count_closed_on(account, date(2024, 9, 5), "rotate") == 0
+
+
+# ------------------------------------------- rotation (SB-1941): review fixes
+
+ROT_THU = datetime(2024, 9, 5, 11, 0)
+
+
+def test_at_its_high_is_judged_on_closes_not_intraday_quotes(engine, provider, conn, monkeypatch):
+    """COLD printed 102 at Wednesday 11:00 (trail_high ratchets to it) and closed
+    Wednesday at 100.5. Thursday at 100.6 it is above every CLOSE since entry:
+    at its high to the daily backtest, so the scan must keep it too — not sell
+    it for being below an intraday print no close ever reached."""
+    from trd.engine.exits import DEFAULT_EXIT_PARAMS
+    from trd.services.backtest import simulate
+
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    provider.add_symbol("COLD", price="102")
+    provider.add_symbol("HOT", price="50.1")
+    assert engine.scan(at=ROT_SWAP).closed == []
+    (row,) = engine.position_rows(open_only=True)
+    assert row.position.trail_high == Decimal("102")
+    tue, wed, thu = ROT_BUY.date(), ROT_SWAP.date(), ROT_THU.date()
+    seed(conn, "COLD", [_day(wed, "100.5", high="102")])
+
+    _swap_day(provider, {"COLD": "100.6"})
+    scanned = engine.scan(at=ROT_THU)
+    assert scanned.rotation is None and scanned.closed == []
+    assert _rotation_skips(scanned) == [
+        "rotation: none for HOT (score 0.90) — no eligible holding to sell"
+    ]
+
+    book = {
+        "COLD": [
+            *_flat(100.0),
+            _day(tue, "100.2", 8),
+            _day(wed, "100.5", high="102"),
+            _day(thu, "100.6"),
+        ],
+        "HOT": [*_flat(50.0), _day(tue, "50.1"), _day(wed, "50.1"), _day(thu, "50.2", 7)],
+    }
+    replayed = simulate(
+        book,
+        strategies=["marked"],
+        position_size=Decimal("1000"),
+        max_positions=1,
+        exit_params={**DEFAULT_EXIT_PARAMS, "rotate_min_score": 0.5},
+        regime_bars={"SPY": _spy(last=thu)},
+    )
+    assert replayed.rotations == 0
+
+    # Below Wednesday's close it is off its high on both sides, and goes.
+    _swap_day(provider, {"COLD": "100.45"})
+    assert engine.scan(at=ROT_THU.replace(hour=12)).rotation is not None
+
+
+def test_at_its_high_compares_the_mark_at_stored_precision(engine, provider, conn, monkeypatch):
+    """Tuesday closed at a float-rendered 100.400000015258789, stored to 8 dp as
+    100.40000002. The same print on Thursday is AT that high; compared unrounded
+    it reads 0.000000005 below and the holding would be sold."""
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    seed(
+        conn,
+        "COLD",
+        [_day(ROT_BUY.date(), "100.400000015258789"), _day(ROT_SWAP.date(), "100.3")],
+    )
+    _swap_day(provider, {"COLD": "100.400000015258789"})
+    result = engine.scan(at=ROT_THU)
+    assert result.rotation is None and result.closed == []
+    assert "no eligible holding" in _rotation_skips(result)[0]
+
+
+def test_a_taken_signal_stores_the_score_it_was_taken_on(engine, provider, conn, monkeypatch):
+    """HOT first fires at 0.5 (Wednesday 10:00, too early to rotate) and is
+    bought on its 0.9 at 11:00. The margin a later swap must clear is measured
+    against the 0.9 it was bought on, not the bar's first firing: Thursday's
+    0.85 is only 0.05 better, short of the 0.30 margin, so HOT stays."""
+    monkeypatch.setitem(_Marked.SCORES, 9, 0.85)
+    _rotation_engine(engine, provider, conn, monkeypatch, strong=("HOT", "WARM"))
+    provider.add_symbol("COLD", price="100.1")
+    provider.add_symbol("HOT", price="50.2", volume=8)
+    early = engine.scan(at=ROT_SWAP.replace(hour=10))
+    assert [(s.symbol, s.score) for s in early.signals] == [("HOT", 0.5)]
+
+    provider.add_symbol("HOT", price="50.2", volume=7)
+    swapped = engine.scan(at=ROT_SWAP)
+    assert swapped.rotation is not None and swapped.rotation.bought_for == "HOT"
+    hot = next(r for r in engine.position_rows(open_only=True) if r.instrument.symbol == "HOT")
+    stored = engine.signals.by_id(hot.position.signal_id)
+    assert stored is not None and stored.acted and stored.score == 0.9
+
+    provider.add_symbol("HOT", price="50.1")
+    provider.add_symbol("WARM", price="50.2", volume=9)
+    thursday = engine.scan(at=ROT_THU)
+    assert thursday.rotation is None and thursday.closed == []
+    assert _rotation_skips(thursday) == [
+        "rotation: none for WARM (score 0.85) — no eligible holding to sell"
+    ]
+
+
+def test_a_daily_engine_never_rotates_into_a_name_it_closed_earlier_today(
+    engine, provider, conn, monkeypatch
+):
+    """X is stopped out at 10:45 and Y takes its slot. At 11:00 X signals 0.9 on
+    a full book: the daily backtest decides once a session and never buys back
+    a name closed on it, so neither does the scan — COLD is not sold for X."""
+    _rotation_engine(engine, provider, conn, monkeypatch, holdings=("COLD", "X"), strong=("Y",))
+    provider.add_symbol("COLD", price="100.1")
+    provider.add_symbol("X", price="95", volume=7)
+    provider.add_symbol("Y", price="50.2", volume=8)
+    morning = engine.scan(at=ROT_SWAP.replace(hour=10, minute=45))
+    assert [(f.symbol, f.rule) for f in morning.closed] == [("X", "stop")]
+    assert [f.symbol for f in morning.opened] == ["Y"]
+
+    later = engine.scan(at=ROT_SWAP)
+    assert later.closed == [] and later.opened == [] and later.rotation is None
+    assert _rotation_skips(later) == [
+        "rotation: none for X (score 0.90) — a position in it was closed earlier today; "
+        "a daily engine does not buy a name back the session it sold it"
+    ]
+    held = sorted(r.instrument.symbol for r in engine.position_rows(open_only=True))
+    assert held == ["COLD", "Y"]
+
+
+def test_an_over_full_book_never_rotates(engine, provider, conn, monkeypatch):
+    """Two held, max lowered to one: the book must shrink to its max, not swap a
+    holding and refill — that would keep it over-full forever."""
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), strong=("HOT",)
+    )
+    conn.execute("UPDATE engine_config SET max_positions = 1")
+    _swap_day(provider, {"COLD1": "100.1", "COLD2": "99.5"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.closed == [] and result.opened == [] and result.rotation is None
+    assert _rotation_skips(result) == []
+    held = sorted(r.instrument.symbol for r in engine.position_rows(open_only=True))
+    assert held == ["COLD1", "COLD2"]
+
+
+def test_the_near_target_check_reads_each_holdings_own_target(engine, provider, conn, monkeypatch):
+    """COLD was opened with target_r 1.0. The config then moves to 3.0, which
+    reaches new entries only. At +0.7R COLD is 0.3R from ITS target — inside the
+    0.5R near-target band — so it is not sold, whatever today's config says."""
+    from trd.services.engine_config import EngineConfigService
+
+    _rotation_engine(engine, provider, conn, monkeypatch, target_r=1.0)
+    (row,) = engine.position_rows(open_only=True)
+    p = row.position
+    EngineConfigService(conn).set(
+        {"target_r": 3.0, "rotate_max_r": 1.0}, "later tuning", datetime(2024, 9, 3, 18, 0)
+    )
+    # It closed at its target on Tuesday and slipped back to ~+0.7R: off its high.
+    seed(conn, "COLD", [_day(ROT_BUY.date(), f"{p.target_price:.2f}")])
+    mark = p.entry_price + p.risk_per_share * 7 / 10
+    _swap_day(provider, {"COLD": f"{mark:.2f}"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.rotation is None and result.closed == []
+    assert "no eligible holding" in _rotation_skips(result)[0]
+
+
+def test_a_short_spy_history_is_named_as_such(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch, spy=_spy(n=50))
+    _swap_day(provider, {"COLD": "100.1"})
+    result = engine.scan(at=ROT_SWAP)
+    assert result.rotation is None
+    assert _rotation_skips(result) == [
+        "rotation: none for HOT (score 0.90) — only 50 settled SPY bars, needs 100 for its "
+        "100-day — run 'trd sync --full'"
+    ]
+
+
+def test_a_missing_spy_instrument_says_run_engine_init(engine, provider, conn, monkeypatch):
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    conn.execute(
+        "DELETE FROM price_daily WHERE instrument_id = (SELECT id FROM instrument "
+        "WHERE symbol = 'SPY')"
+    )
+    conn.execute("DELETE FROM instrument WHERE symbol = 'SPY'")
+    _swap_day(provider, {"COLD": "100.1"})
+    (line,) = _rotation_skips(engine.scan(at=ROT_SWAP))
+    assert "SPY is not registered" in line and "run 'trd engine init'" in line
+
+
+def test_the_unaffordable_line_floors_buying_power_to_the_cent(engine, provider, conn, monkeypatch):
+    from decimal import ROUND_DOWN
+
+    from trd.engine.settlement import settles_on
+
+    _rotation_engine(engine, provider, conn, monkeypatch, capital=Decimal("1100"))
+    _swap_day(provider, {"COLD": "100.1"})
+    (row,) = engine.position_rows(open_only=True)
+    result = engine.scan(at=ROT_SWAP)
+    (line,) = _rotation_skips(result)
+    ledger = engine.cash(ROT_SWAP.date())
+    assert ledger is not None
+    power = ledger.with_pending(
+        Decimal("100.1") * row.position.remaining_quantity, settles_on(ROT_SWAP.date())
+    ).buying_power
+    assert f"${power.quantize(Decimal('0.01'), rounding=ROUND_DOWN):,.2f} buying power" in line
+
+
+def test_a_day_engine_with_rotation_stored_never_rotates_and_says_so(
+    engine, provider, conn, monkeypatch
+):
+    """A day engine's holdings are all from this session. A stored knob (from a
+    home that predates the refusal) is shown as inactive, not as 'on'."""
+    from trd.cli.render import engine_status_renderables
+
+    _rotation_engine(engine, provider, conn, monkeypatch)
+    status = engine.status().model_copy(update={"flat_at_minute": 1555})
+    text = "".join(_render(r) for r in engine_status_renderables(status))
+    assert "NOT active" in text and "day engine" in text
+
+
+def test_quote_is_stale_compares_at_storage_precision(conn):
+    """The prior close re-quoted with more digits than DECIMAL(24, 8) keeps is
+    still the prior close — no print yet, not a fresh one."""
+    from trd.engine.bars import BarSource
+    from trd.models import Quote
+
+    prior = "100.400000015258789"
+    iid = seed(conn, "AAA", [_day(date(2024, 9, 3), prior)])
+    source = BarSource(PriceRepo(conn), DAILY)
+    stored = source.stored(iid)
+    assert stored[-1].close == Decimal("100.40000002")
+    now = datetime(2024, 9, 4, 11, 0)
+    assert source.quote_is_stale(stored, Quote(symbol="AAA", price=Decimal(prior)), now)
+    assert not source.quote_is_stale(stored, Quote(symbol="AAA", price=Decimal("100.41")), now)
+
+
+def test_review_names_the_rotate_rule():
+    from trd.services.review import ROTATE_INTENT, _rule_bits
+
+    assert _rule_bits("rotate") == ("Rotation", ROTATE_INTENT)
+
+
+def test_the_rotation_study_leaves_out_a_session_the_scan_rotated(
+    engine, provider, conn, monkeypatch
+):
+    """The scan sold COLD2 for HOT1; HOT2 fired in the same pass on the full
+    book. `trd engine rotation` must not measure that session as a swap that
+    never happened, nor pair HOT2 with the holding the rotation already sold."""
+    from trd.services.rotation import RotationService
+
+    _rotation_engine(
+        engine, provider, conn, monkeypatch, holdings=("COLD1", "COLD2"), strong=("HOT1", "HOT2")
+    )
+    _swap_day(provider, {"COLD1": "100.1", "COLD2": "99.5"}, strong=("HOT1", "HOT2"))
+    result = engine.scan(at=ROT_SWAP)
+    assert result.rotation is not None and result.rotation.sold == "COLD2"
+
+    tue, wed = ROT_BUY.date(), ROT_SWAP.date()
+    marks = {"COLD1": "100.1", "COLD2": "99.5", "HOT1": "50.2", "HOT2": "50.2"}
+    for symbol, price in marks.items():
+        hot = symbol.startswith("HOT")
+        ahead = [_day(wed + timedelta(days=k), price) for k in range(1, 12)]
+        seed(
+            conn,
+            symbol,
+            [_day(tue, "50.1" if hot else "100.2"), _day(wed, price, 7 if hot else 1_000), *ahead],
+        )
+    report = RotationService(conn).report()
+    assert [r for r in report.rows if r.session == wed] == []
+    assert all(r.sold is None or r.sold.symbol != "COLD2" for r in report.rows)

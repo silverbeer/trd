@@ -39,7 +39,7 @@ from statistics import median
 from pydantic import BaseModel, computed_field
 
 from trd.build import build_version
-from trd.engine import EXIT_REGISTRY, is_manual_exit
+from trd.engine import EXIT_REGISTRY, ROTATE_EXIT_NAME, is_manual_exit, is_rotate_exit
 from trd.engine import REGISTRY as STRATEGIES
 from trd.models import EngineConfig, SignalOutcome, TradeOutcome
 from trd.services.daily_report import EngineDay, engine_day
@@ -311,9 +311,19 @@ def _strategy_bits(key: str) -> tuple[str, str]:
     return rule.name, rule.description
 
 
+# Not a registered exit rule (the entry pass decides it, SB-1941), so it has no
+# registry prose of its own.
+ROTATE_INTENT = (
+    "With the book full, sell the coldest eligible holding to take a signal that "
+    "outscores the one that bought it, at most once a session."
+)
+
+
 def _rule_bits(key: str | None) -> tuple[str | None, str | None]:
     if key is None:
         return None, None
+    if is_rotate_exit(key):
+        return ROTATE_EXIT_NAME, ROTATE_INTENT
     rule = EXIT_REGISTRY.get(key)
     if rule is None:
         return key, None

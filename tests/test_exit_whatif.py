@@ -155,6 +155,26 @@ def test_variants_are_paired_against_the_baseline_on_the_same_trades() -> None:
     assert same == 100.0
 
 
+def test_a_rotated_exit_stays_out_of_actual_and_the_replay_error() -> None:
+    """SB-1941: a rotation's exit was the entry pass making room for a stronger
+    signal, which no exit param reproduces. Like a manual close, its ENTRY is
+    still replayed by every arm; its booked exit is not scored as 'actual'."""
+    runner_bars = session({(10, 30): "115", (11, 0): "105"}, default="105")
+    stopped = session({(10, 10): "89"})
+    trades = [
+        (live(pid=1, exit_price="101", rule="rotate"), runner_bars),
+        (live(pid=2), stopped),
+    ]
+    actual, base, (arm,), excluded, gap, same = compare(
+        trades, FIVE, DAY, [{"target_r": 1.5}], FillMode.CLOSE
+    )
+    assert base.trades == arm.trades == 2
+    assert actual.trades == 1 and actual.rules == {"stop": 1}
+    assert excluded == {"rotated out (rotate): out of 'actual' and the replay error": 1}
+    assert gap == pytest.approx(0.0)  # only the stop-out, which the replay matches
+    assert same == 100.0
+
+
 def test_an_unchanged_variant_reports_zero_difference_not_noise() -> None:
     """A param that does not alter a single exit must read as exactly zero, with
     nothing changed — the trail_activate_r=0.5 case on the live config, where

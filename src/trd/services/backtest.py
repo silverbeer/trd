@@ -39,7 +39,6 @@ What a daily bar cannot express, this module decides explicitly:
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -51,7 +50,14 @@ from trd.engine import REGISTRY as STRATEGIES
 from trd.engine import evaluate_exits, regime
 from trd.engine.bars import DAILY, BarSource
 from trd.engine.base import StrategyContext
-from trd.engine.exits import DEFAULT_EXIT_PARAMS, RULES, ExitDecision, exit_quantity
+from trd.engine.exits import (
+    DEFAULT_EXIT_PARAMS,
+    ROTATE_EXIT_RULE,
+    RULES,
+    ExitDecision,
+    exit_quantity,
+    fractional_params,
+)
 from trd.engine.settlement import settles_on
 from trd.errors import TrdError
 from trd.models import (
@@ -72,7 +78,21 @@ from trd.services.engine import (
     strategy_stats,
 )
 from trd.services.outcomes import excursion, pooled_capture
-from trd.services.rotation import Holding, RotationRule, coldest
+
+# ROTATE_KEYS and RotationSettings live in services/rotation.py (SB-1941) so the
+# paper scan shares them; re-exported here so existing imports keep working.
+from trd.services.rotation import (
+    ROTATE_KEYS as ROTATE_KEYS,
+)
+from trd.services.rotation import (
+    Holding,
+    coldest,
+    rotation_rule,
+    rotation_settings,
+)
+from trd.services.rotation import (
+    RotationSettings as RotationSettings,
+)
 from trd.timeframes import SESSION_OPEN_MINUTE
 
 YOUNG_CAVEAT = (
@@ -420,53 +440,6 @@ def _window_stats(
     return out
 
 
-ROTATE_KEYS = (
-    "rotate_min_score",
-    "rotate_after_minutes",
-    "rotate_max_r",
-    "rotate_regime_sma",
-    "rotate_margin",
-)
-
-
-@dataclass(frozen=True)
-class RotationSettings:
-    """The rotation rule's knobs (SB-1539, SB-1938), resolved once so the service
-    that loads the market series and `simulate` that reads them agree."""
-
-    min_score: float
-    after_minutes: int
-    max_r: Decimal
-    regime_sma: int
-    margin: float
-    # The VIX ceiling the market check reads. Taken from regime_vix_max, but
-    # before --no-regime zeroes it: that switch is about the entry gate.
-    vix_max: float
-
-    @property
-    def on(self) -> bool:
-        return self.min_score > 0
-
-
-def rotation_settings(
-    exit_params: Mapping[str, float], vix_max: float | None = None
-) -> RotationSettings:
-    """`exit_params` over DEFAULT_EXIT_PARAMS for the rotate_* keys. A stored
-    config is not merged with the defaults after init, so a home created before
-    a key existed would otherwise read whatever fallback each caller guessed."""
-    p = {k: float(exit_params.get(k, DEFAULT_EXIT_PARAMS[k])) for k in ROTATE_KEYS}
-    if vix_max is None:
-        vix_max = float(exit_params.get("regime_vix_max", DEFAULT_EXIT_PARAMS["regime_vix_max"]))
-    return RotationSettings(
-        min_score=p["rotate_min_score"],
-        after_minutes=int(p["rotate_after_minutes"]),
-        max_r=Decimal(str(p["rotate_max_r"])),
-        regime_sma=int(p["rotate_regime_sma"]),
-        margin=p["rotate_margin"],
-        vix_max=vix_max,
-    )
-
-
 def _in_blackout(earnings: list[date] | None, today: date, days: int) -> bool:
     """Same window as EngineService._earnings_blackout, checked in memory."""
     if not earnings or days <= 0:
@@ -666,13 +639,7 @@ def simulate(
     # rotate_max_r, outscored by rotate_margin, and only on a green market.
     rotate = rotation_settings(exit_params, rotate_vix_max)
     rotate_min = rotate.min_score
-    rotate_rule = RotationRule(
-        target_r=Decimal(str(exit_params.get("target_r", 2.0))),
-        max_r=rotate.max_r,
-        margin=rotate.margin,
-        exempt_at_high=True,
-        exempt_same_session=True,
-    )
+    rotate_rule = rotation_rule(exit_params, rotate)
     # Decisions on a daily walk are at the close, so the delay only binds intraday.
     rotate_opens = SESSION_OPEN_MINUTE + rotate.after_minutes if source.is_intraday else None
     regime_dates = {k: [b.date for b in v] for k, v in regime_series.items()}
@@ -879,12 +846,13 @@ def simulate(
             regime_blocked += 1
         # A full book may still rotate: evaluate the candidates so the strongest
         # can be weighed against the coldest holding. Not when the entry budget
-        # is what binds — a spent budget is not a full book.
+        # is what binds — a spent budget is not a full book. Exactly full: an
+        # over-full book (max lowered after the fact) must shrink, not swap.
         may_rotate = (
             rotate_min > 0
             and rotated_on != today
             and (rotate_opens is None or minute >= rotate_opens)
-            and len(open_positions) >= max_positions
+            and len(open_positions) == max_positions
             and (max_entries_per_day <= 0 or entries_today < max_entries_per_day)
         )
         if (
@@ -971,8 +939,13 @@ def simulate(
                             r_now=(mark - position.entry_price) / position.risk_per_share,
                             mark=mark,
                             entry_score=entry_scores.get(position.id),
+                            # trail_high here is the entry price and every bar's
+                            # close since: the scan judges its high the same way.
                             at_high=mark >= position.trail_high,
                             opened_this_session=position.opened_at.date() == today,
+                            # Its own stored target, as the scan reads it.
+                            target_r=(position.target_price - position.entry_price)
+                            / position.risk_per_share,
                         )
                     )
                 cold = coldest(held_now, rotate_rule, candidates[0][0])
@@ -1008,7 +981,7 @@ def simulate(
                     record_close(
                         cold.position_id,
                         cold.mark,
-                        "rotate",
+                        ROTATE_EXIT_RULE,
                         f"rotated out at {cold.r_now:+.2f}R for {candidates[0][1]} "
                         f"(score {candidates[0][0]:.2f})",
                         index[cold.symbol][stamp],
@@ -1288,6 +1261,9 @@ class BacktestService:
         negative = sorted(k for k, v in overrides.items() if v < 0)
         if negative:
             raise TrdError(f"Exit params cannot be negative: {', '.join(negative)}.")
+        fractional = fractional_params(overrides)
+        if fractional:
+            raise TrdError(f"{', '.join(fractional)}: must be a whole number.")
         params.update(overrides)
         # Rotation reads the VIX ceiling the engine is configured with, whatever
         # --no-regime did to the entry gate's copy above.

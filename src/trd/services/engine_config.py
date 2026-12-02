@@ -28,7 +28,7 @@ from pathlib import Path
 import duckdb
 from pydantic import BaseModel
 
-from trd.engine.exits import DEFAULT_EXIT_PARAMS
+from trd.engine.exits import DEFAULT_EXIT_PARAMS, fractional_params
 from trd.errors import TrdError
 from trd.models import EngineConfig
 from trd.repos.engine import EngineConfigRepo, EnginePositionRepo
@@ -50,6 +50,9 @@ class ParamScope(StrEnum):
     # The live scan never reads it. Setting one would claim a change that
     # cannot happen, so `set` refuses.
     BACKTEST = "backtest only"
+    # Read by the scan, but not on THIS engine: the rotate_* knobs on a live
+    # engine (SB-1949) or a day engine, where no rotation runs (SB-1941).
+    INACTIVE = "inactive on this engine"
 
 
 SCOPES: dict[str, ParamScope] = {
@@ -65,16 +68,63 @@ SCOPES: dict[str, ParamScope] = {
     "entry_delay_minutes": ParamScope.ENTRY,
     "regime_sma": ParamScope.ENTRY,
     "regime_vix_max": ParamScope.ENTRY,
-    "rotate_min_score": ParamScope.BACKTEST,
-    "rotate_after_minutes": ParamScope.BACKTEST,
-    "rotate_max_r": ParamScope.BACKTEST,
-    "rotate_regime_sma": ParamScope.BACKTEST,
-    "rotate_margin": ParamScope.BACKTEST,
+    # The paper scan rotates (SB-1941): read every pass, against the open book.
+    # A live engine refuses rotate_min_score > 0 until SB-1949, and so does a
+    # day engine (see `set`); on either they report INACTIVE (`scope_on`).
+    "rotate_min_score": ParamScope.OPEN,
+    "rotate_after_minutes": ParamScope.OPEN,
+    "rotate_max_r": ParamScope.OPEN,
+    "rotate_regime_sma": ParamScope.OPEN,
+    "rotate_margin": ParamScope.OPEN,
     "max_per_symbol": ParamScope.BACKTEST,
 }
 # A zero here is not "off" — it is a stop at the entry price, a target at the
 # entry price, or a trail glued to the high.
 MUST_BE_POSITIVE = frozenset({"stop_atr_mult", "target_r", "trail_atr_mult"})
+ROTATE_PARAMS = frozenset(k for k in DEFAULT_EXIT_PARAMS if k.startswith("rotate_"))
+
+
+def rotation_refused(params: dict[str, float], live: bool) -> str | None:
+    """Why `rotate_min_score` > 0 cannot be set on this engine, or None. Shared
+    by `set` and `trd engine init`, so the two refuse the same engines."""
+    if float(params.get("rotate_min_score", 0)) <= 0:
+        return None
+    if live:
+        return (
+            "A live engine does not rotate yet: the scan cannot write the sell for a "
+            "rotation (SB-1949), so rotate_min_score > 0 would change nothing. "
+            "Rotation runs on paper engines only; leave it at 0 here."
+        )
+    if float(params.get("flat_at_minute", 0)) > 0:
+        return (
+            "A day engine (flat_at_minute set) does not rotate: every holding was "
+            "opened this session, which a rotation never sells, so rotate_min_score "
+            "> 0 would change nothing. Leave it at 0 here."
+        )
+    return None
+
+
+def rotation_active(params: dict[str, float], live: bool) -> bool:
+    """Whether the scan rotates on an engine with these params: paper, swing,
+    rotate_min_score > 0. The one definition status and config views read."""
+    return (
+        not live
+        and float(params.get("rotate_min_score", 0)) > 0
+        and float(params.get("flat_at_minute", 0)) <= 0
+    )
+
+
+def scope_on(key: str, params: dict[str, float], live: bool) -> ParamScope:
+    """What a change to `key` reaches on THIS engine. The rotate_* knobs do
+    nothing where rotation cannot run (live, day mode). regime_vix_max is an
+    entry gate, but with rotation on it is also the rotation's VIX ceiling,
+    which decides whether a holding is sold."""
+    scope = SCOPES.get(key, ParamScope.OPEN)
+    if key in ROTATE_PARAMS and (live or float(params.get("flat_at_minute", 0)) > 0):
+        return ParamScope.INACTIVE
+    if key == "regime_vix_max" and rotation_active(params, live):
+        return ParamScope.OPEN
+    return scope
 
 
 class ExitParam(BaseModel):
@@ -110,6 +160,7 @@ class ConfigChange(BaseModel):
 
 def _view(config: EngineConfig) -> ConfigView:
     params = {**DEFAULT_EXIT_PARAMS, **config.exit_params}
+    live = config.is_live
     return ConfigView(
         config_id=config.id,
         mode=config.mode.value,
@@ -120,7 +171,7 @@ def _view(config: EngineConfig) -> ConfigView:
                 value=float(params[key]),
                 default=float(default),
                 changed=float(params[key]) != float(default),
-                scope=SCOPES.get(key, ParamScope.OPEN),
+                scope=scope_on(key, params, live),
             )
             for key, default in DEFAULT_EXIT_PARAMS.items()
         ],
@@ -174,23 +225,34 @@ class EngineConfigService:
                 raise TrdError(f"{key} must be a finite number >= 0, got {value!r}.")
             if key in MUST_BE_POSITIVE and number == 0:
                 raise TrdError(f"{key} must be greater than 0.")
+        fractional = fractional_params(values)
+        if fractional:
+            raise TrdError(f"{', '.join(fractional)}: must be a whole number.")
 
         config = self._config()
         merged = {**config.exit_params, **{k: float(v) for k, v in values.items()}}
         flat_at = int(merged.get("flat_at_minute", 0))
         if config.is_live and flat_at:
             raise TrdError("A live engine has no flat-at time: it is a swing engine on daily bars.")
+        # Only when this change turns rotation on (or makes a rotating paper
+        # engine a day engine): a value already stored — a home configured
+        # before the refusal existed — must not block unrelated changes.
+        if "rotate_min_score" in values or "flat_at_minute" in values:
+            refused_rotation = rotation_refused(merged, config.is_live)
+            if refused_rotation:
+                raise TrdError(refused_rotation)
         refused = day_mode_on_daily_bars(config.timeframe, flat_at)
         if refused:
             raise TrdError(refused)
 
         current = {**DEFAULT_EXIT_PARAMS, **config.exit_params}
+        after = {**DEFAULT_EXIT_PARAMS, **merged}
         changes = [
             ParamChange(
                 key=key,
                 old=float(current[key]),
                 new=float(value),
-                scope=SCOPES.get(key, ParamScope.OPEN),
+                scope=scope_on(key, after, config.is_live),
             )
             for key, value in values.items()
             if float(current[key]) != float(value)

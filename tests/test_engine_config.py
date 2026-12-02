@@ -48,7 +48,9 @@ def test_show_lists_every_param_with_its_default_and_scope(engine, provider, con
         "rotate_regime_sma",
         "rotate_margin",
     ):
-        assert by[key].scope == ParamScope.BACKTEST
+        # The paper scan rotates (SB-1941): read every pass, against the open book.
+        assert by[key].scope == ParamScope.OPEN
+    assert by["max_per_symbol"].scope == ParamScope.BACKTEST
 
 
 def test_set_changes_the_bag_in_place_and_keeps_the_config(engine, provider, conn, tmp_path):  # noqa: F811
@@ -93,9 +95,6 @@ def test_setting_the_same_value_writes_nothing(engine, provider, conn, tmp_path)
     ("values", "reason", "match"),
     [
         ({"trail_mult": 1.5}, "x", "Unknown exit params: trail_mult"),
-        ({"rotate_min_score": 0.5}, "x", "backtest only"),
-        ({"rotate_margin": 0.1}, "x", "backtest only"),
-        ({"rotate_regime_sma": 50}, "x", "backtest only"),
         ({"max_per_symbol": 2}, "x", "backtest only"),
         ({"trail_atr_mult": 0}, "x", "greater than 0"),
         ({"trail_atr_mult": -1}, "x", ">= 0"),
@@ -112,6 +111,45 @@ def test_refusals_happen_before_any_write(engine, provider, conn, tmp_path, valu
         EngineConfigService(conn).set(values, reason, NOW, audit_dir=tmp_path)
     assert EngineConfigRepo(conn).get() == before
     assert not (tmp_path / AUDIT_FILENAME).exists()
+
+
+def test_a_paper_engine_takes_the_rotate_params(engine, provider, conn, tmp_path):  # noqa: F811
+    _paper(engine, provider)
+    change = EngineConfigService(conn).set(
+        {"rotate_min_score": 0.5, "rotate_margin": 0.2}, "try rotation", NOW, audit_dir=tmp_path
+    )
+    assert {c.key: (c.new, c.scope) for c in change.changes} == {
+        "rotate_min_score": (0.5, ParamScope.OPEN),
+        "rotate_margin": (0.2, ParamScope.OPEN),
+    }
+    config = EngineConfigRepo(conn).get()
+    assert config is not None and config.exit_params["rotate_min_score"] == 0.5
+
+
+def _live_engine(engine, provider):  # noqa: F811
+    provider.add_symbol("AAA", price="100")
+    engine.init(
+        account_name="brokerage",
+        symbols=["AAA"],
+        strategies=["momentum"],
+        position_size=Decimal("50"),
+        capital=Decimal("500"),
+        mode=EngineMode.LIVE,
+    )
+
+
+def test_a_live_engine_refuses_rotation_until_sb_1949(engine, provider, conn, tmp_path):  # noqa: F811
+    _live_engine(engine, provider)
+    before = EngineConfigRepo(conn).get()
+    with pytest.raises(TrdError, match=r"live engine does not rotate yet.*SB-1949"):
+        EngineConfigService(conn).set({"rotate_min_score": 0.5}, "x", NOW, audit_dir=tmp_path)
+    assert EngineConfigRepo(conn).get() == before
+    assert not (tmp_path / AUDIT_FILENAME).exists()
+    # Off, and the other rotate knobs, change nothing a live scan does: allowed.
+    change = EngineConfigService(conn).set(
+        {"rotate_min_score": 0.0, "rotate_margin": 0.4}, "tune for later", NOW
+    )
+    assert [c.key for c in change.changes] == ["rotate_margin"]
 
 
 def test_a_live_engine_refuses_a_flat_at_time(engine, provider, conn):  # noqa: F811
@@ -212,3 +250,161 @@ def test_the_view_keeps_the_initial_stop_until_the_trail_activates(engine, provi
     assert engine.position_rows()[0].stop_in_force == Decimal("90")
     engine.positions.touch(pos.id, Decimal("125"), 4, date(2026, 8, 5))
     assert engine.position_rows()[0].stop_in_force == Decimal("120")  # 125 - 1 x 5
+
+
+def test_live_rotation_must_be_zeroed_first(engine, provider, conn, tmp_path):  # noqa: F811
+    """`init` refuses rotate_min_score > 0 on a live engine. A home configured
+    before that refusal can still carry it in the stored bag: there it blocks
+    nothing else — `set` refuses only a change that turns rotation ON — and
+    setting it back to 0 goes through, persisted and audited."""
+    provider.add_symbol("AAA", price="100")
+    live = {
+        "account_name": "brokerage",
+        "symbols": ["AAA"],
+        "strategies": ["momentum"],
+        "position_size": Decimal("50"),
+        "capital": Decimal("500"),
+        "mode": EngineMode.LIVE,
+    }
+    with pytest.raises(TrdError, match=r"live engine does not rotate yet.*SB-1949"):
+        engine.init(**live, exit_params={"rotate_min_score": 0.5})
+    assert EngineConfigRepo(conn).get() is None
+
+    engine.init(**live)
+    config = EngineConfigRepo(conn).get()
+    assert config is not None
+    conn.execute(
+        "UPDATE engine_config SET exit_params = ?",
+        [json.dumps({**config.exit_params, "rotate_min_score": 0.5})],
+    )
+    service = EngineConfigService(conn)
+    service.set({"trail_atr_mult": 2.0}, "tune", NOW, audit_dir=tmp_path)
+    config = EngineConfigRepo(conn).get()
+    assert config is not None and config.exit_params["trail_atr_mult"] == 2.0
+
+    with pytest.raises(TrdError, match="live engine does not rotate yet"):
+        service.set({"rotate_min_score": 0.6}, "x", NOW, audit_dir=tmp_path)
+
+    change = service.set({"rotate_min_score": 0.0}, "off on live", NOW, audit_dir=tmp_path)
+    assert [(c.key, c.old, c.new) for c in change.changes] == [("rotate_min_score", 0.5, 0.0)]
+    config = EngineConfigRepo(conn).get()
+    assert config is not None and config.exit_params["rotate_min_score"] == 0.0
+    assert "off on live" in (tmp_path / AUDIT_FILENAME).read_text()
+
+
+def _day_engine(engine, provider, **params):  # noqa: F811
+    provider.add_symbol("AAA", price="100")
+    engine.init(
+        symbols=["AAA"],
+        strategies=["breakout"],
+        timeframe="5m",
+        exit_params={"flat_at_minute": 1555, **params},
+    )
+
+
+def test_a_day_engine_refuses_rotation(engine, provider, conn, tmp_path):  # noqa: F811
+    with pytest.raises(TrdError, match=r"day engine .* does not rotate"):
+        _day_engine(engine, provider, rotate_min_score=0.5)
+    _day_engine(engine, provider)
+    with pytest.raises(TrdError, match=r"day engine .* does not rotate"):
+        EngineConfigService(conn).set({"rotate_min_score": 0.5}, "x", NOW, audit_dir=tmp_path)
+    assert not (tmp_path / AUDIT_FILENAME).exists()
+    by = {p.key: p for p in EngineConfigService(conn).show().params}
+    assert by["rotate_min_score"].scope == ParamScope.INACTIVE
+
+
+def test_a_paper_engine_with_rotation_cannot_become_a_day_engine(
+    engine,  # noqa: F811
+    provider,
+    conn,
+):
+    provider.add_symbol("AAA", price="100")
+    engine.init(
+        symbols=["AAA"],
+        strategies=["breakout"],
+        timeframe="5m",
+        exit_params={"rotate_min_score": 0.5},
+    )
+    with pytest.raises(TrdError, match=r"day engine .* does not rotate"):
+        EngineConfigService(conn).set({"flat_at_minute": 1555}, "x", NOW)
+
+
+def test_rotate_params_are_inactive_on_a_live_engine(engine, provider, conn):  # noqa: F811
+    """A live engine does not rotate (SB-1949): its rotate_* knobs reach nothing,
+    and must not be reported as reaching the open book."""
+    provider.add_symbol("AAA", price="100")
+    engine.init(
+        account_name="brokerage",
+        symbols=["AAA"],
+        strategies=["momentum"],
+        position_size=Decimal("50"),
+        capital=Decimal("500"),
+        mode=EngineMode.LIVE,
+    )
+    by = {p.key: p for p in EngineConfigService(conn).show().params}
+    for key in ("rotate_min_score", "rotate_margin", "rotate_max_r"):
+        assert by[key].scope == ParamScope.INACTIVE
+    assert by["regime_vix_max"].scope == ParamScope.ENTRY
+    change = EngineConfigService(conn).set({"rotate_margin": 0.4}, "for later", NOW)
+    assert [(c.key, c.scope) for c in change.changes] == [("rotate_margin", ParamScope.INACTIVE)]
+    assert change.open_positions == []
+
+
+def test_regime_vix_max_reaches_open_positions_with_rotation_on(
+    engine,  # noqa: F811
+    provider,
+    conn,
+):
+    """With rotation on, the VIX ceiling also decides whether a holding is sold
+    — not only whether to buy."""
+    _paper(engine, provider)
+    service = EngineConfigService(conn)
+    by = {p.key: p for p in service.show().params}
+    assert by["regime_vix_max"].scope == ParamScope.ENTRY
+    change = service.set({"rotate_min_score": 0.5, "regime_vix_max": 25}, "rotate", NOW)
+    assert {c.key: c.scope for c in change.changes} == {
+        "rotate_min_score": ParamScope.OPEN,
+        "regime_vix_max": ParamScope.OPEN,
+    }
+    by = {p.key: p for p in service.show().params}
+    assert by["regime_vix_max"].scope == ParamScope.OPEN
+
+
+@pytest.mark.parametrize("key", ["rotate_regime_sma", "rotate_after_minutes"])
+def test_integer_knobs_refuse_a_fraction(engine, provider, conn, key):  # noqa: F811
+    """int() would read 0.5 as 0 — for rotate_regime_sma that switches the SPY
+    half of the market check off while `config` shows 0.5."""
+    _paper(engine, provider)
+    with pytest.raises(TrdError, match=f"{key}: must be a whole number"):
+        EngineConfigService(conn).set({key: 0.5}, "x", NOW)
+    EngineConfigService(conn).set({key: 50}, "whole", NOW)
+    with pytest.raises(TrdError, match="must be a whole number"):
+        engine.init(symbols=["AAA"], strategies=["breakout"], exit_params={key: 0.5})
+
+
+def test_rotate_params_through_the_cli_on_a_paper_engine(cli_env):
+    """The CLI path: no longer refused as backtest-only, reported as reaching
+    open positions, and shown as changed afterwards."""
+    cli_env.add_symbol("AAA", price="100")
+    assert runner.invoke(app, ["engine", "init", "--symbols", "AAA"]).exit_code == 0
+    res = runner.invoke(
+        app,
+        [
+            "engine",
+            "config",
+            "set",
+            "-p",
+            "rotate_min_score=0.6",
+            "--reason",
+            "paper try",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    (row,) = json.loads(res.output)["changes"]
+    assert row["key"] == "rotate_min_score" and row["new"] == 0.6
+    assert row["scope"] == ParamScope.OPEN.value
+
+    shown = json.loads(runner.invoke(app, ["engine", "config", "--json"]).output)
+    rot = next(p for p in shown["params"] if p["key"] == "rotate_min_score")
+    assert rot["value"] == 0.6 and rot["changed"] is True

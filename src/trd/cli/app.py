@@ -3960,7 +3960,8 @@ def engine_config_set(
 
     Only the exit-param bag changes: same config, account, universe and mode,
     no re-init. The next scan reads the new values; 'open positions' params
-    reach every trade already on. Backtest-only knobs are refused. Each change
+    reach every trade already on. Backtest-only knobs are refused, and so is
+    rotate_min_score > 0 on a live engine (paper only until SB-1949). Each change
     is appended to TRD_HOME/engine-config-changes.jsonl with the reason.
     Measure first: 'trd engine what-if -p KEY=V1,V2'.
     """

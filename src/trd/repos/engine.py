@@ -400,8 +400,18 @@ class EngineSignalRepo:
         ).fetchone()
         return _row_to_signal(row) if row else None
 
-    def mark_acted(self, signal_id: int) -> None:
-        self.conn.execute("UPDATE engine_signal SET acted = TRUE WHERE id = ?", [signal_id])
+    def mark_acted(self, signal_id: int, score: float | None = None) -> None:
+        """Mark a signal taken. With `score`, also record the score it was taken
+        on (SB-1941): a row is stored at a bar's FIRST firing, and a later pass on
+        the same bar can rank — and buy — on a different score. So a taken
+        signal's stored score is the score at entry, which is what the rotation
+        margin is measured against; a passed signal's stays its first firing."""
+        if score is None:
+            self.conn.execute("UPDATE engine_signal SET acted = TRUE WHERE id = ?", [signal_id])
+            return
+        self.conn.execute(
+            "UPDATE engine_signal SET acted = TRUE, score = ? WHERE id = ?", [score, signal_id]
+        )
 
     def list_recent(
         self, limit: int = 50, strategy: str | None = None
@@ -510,6 +520,31 @@ class EnginePositionRepo:
             [account_id, session],
         ).fetchone()
         return int(row[0]) if row else 0
+
+    def count_closed_on(self, account_id: int, session: date, rule: str) -> int:
+        """Positions closed during one session by `rule` — how the paper scan
+        knows it has already rotated today (SB-1941)."""
+        row = self.conn.execute(
+            """
+            SELECT count(*) FROM engine_position
+            WHERE account_id = ? AND CAST(closed_at AS DATE) = ? AND exit_rule = ?
+            """,
+            [account_id, session, rule],
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def instruments_closed_on(self, account_id: int, session: date) -> set[int]:
+        """Instruments with a position closed during one session, by any rule —
+        how a daily paper scan keeps a rotation from buying back a name it sold
+        earlier that session (SB-1941), as the daily backtest does."""
+        rows = self.conn.execute(
+            """
+            SELECT DISTINCT instrument_id FROM engine_position
+            WHERE account_id = ? AND CAST(closed_at AS DATE) = ?
+            """,
+            [account_id, session],
+        ).fetchall()
+        return {int(r[0]) for r in rows}
 
     def get(self, position_id: int) -> EnginePosition | None:
         row = self.conn.execute(

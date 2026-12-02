@@ -51,6 +51,7 @@ import duckdb
 from pydantic import BaseModel, computed_field
 
 from trd.engine.bars import BarSource
+from trd.engine.exits import DEFAULT_EXIT_PARAMS, is_rotate_exit
 from trd.errors import TrdError
 from trd.models import Bar, EnginePosition, EngineSignal, Instrument
 from trd.repos import PriceRepo
@@ -91,8 +92,14 @@ class Holding(BaseModel):
     # What the rotation RULE (SB-1938) reads beyond the study's view. Defaults
     # are neutral, so a holding built without them is judged as before.
     entry_score: float | None = None  # the score of the signal that opened it
-    at_high: bool = False  # mark at/above its high-water mark: still growing
+    # Mark at/above its highest CLOSE since entry (or the entry price): still
+    # growing. Closes, not intraday quotes, so the scan and the backtest agree.
+    at_high: bool = False
     opened_this_session: bool = False
+    # The holding's OWN target in R, from its stored target price. target_r
+    # reaches new entries only, so after a config change the book can hold
+    # trades aimed at different targets; None falls back to the rule's.
+    target_r: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +117,67 @@ class RotationRule:
     # Never sell a holding sitting at its high, or one opened this session.
     exempt_at_high: bool = False
     exempt_same_session: bool = False
+
+
+ROTATE_KEYS = (
+    "rotate_min_score",
+    "rotate_after_minutes",
+    "rotate_max_r",
+    "rotate_regime_sma",
+    "rotate_margin",
+)
+
+
+@dataclass(frozen=True)
+class RotationSettings:
+    """The rotation rule's knobs (SB-1539, SB-1938), resolved once so the service
+    that loads the market series, `simulate` that reads them and the paper scan
+    (SB-1941) agree."""
+
+    min_score: float
+    after_minutes: int
+    max_r: Decimal
+    regime_sma: int
+    margin: float
+    # The VIX ceiling the market check reads. Taken from regime_vix_max, but
+    # before --no-regime zeroes it: that switch is about the entry gate.
+    vix_max: float
+
+    @property
+    def on(self) -> bool:
+        return self.min_score > 0
+
+
+def rotation_settings(
+    exit_params: Mapping[str, float], vix_max: float | None = None
+) -> RotationSettings:
+    """`exit_params` over DEFAULT_EXIT_PARAMS for the rotate_* keys. A stored
+    config is not merged with the defaults after init, so a home created before
+    a key existed would otherwise read whatever fallback each caller guessed."""
+    p = {k: float(exit_params.get(k, DEFAULT_EXIT_PARAMS[k])) for k in ROTATE_KEYS}
+    if vix_max is None:
+        vix_max = float(exit_params.get("regime_vix_max", DEFAULT_EXIT_PARAMS["regime_vix_max"]))
+    return RotationSettings(
+        min_score=p["rotate_min_score"],
+        after_minutes=int(p["rotate_after_minutes"]),
+        max_r=Decimal(str(p["rotate_max_r"])),
+        regime_sma=int(p["rotate_regime_sma"]),
+        margin=p["rotate_margin"],
+        vix_max=vix_max,
+    )
+
+
+def rotation_rule(exit_params: Mapping[str, float], settings: RotationSettings) -> RotationRule:
+    """Which holdings the rotation RULE may sell (SB-1938). One definition for
+    the backtest and the paper scan (SB-1941), so the two cannot pick a
+    different holding from the same book."""
+    return RotationRule(
+        target_r=Decimal(str(exit_params.get("target_r", DEFAULT_EXIT_PARAMS["target_r"]))),
+        max_r=settings.max_r,
+        margin=settings.margin,
+        exempt_at_high=True,
+        exempt_same_session=True,
+    )
 
 
 class RotationRow(BaseModel):
@@ -242,7 +310,8 @@ def eligible(holding: Holding, rule: RotationRule, score: float | None = None) -
     """Whether `rule` lets a rotation sell `holding` for a signal scoring `score`."""
     if holding.sessions_held < rule.grace_bars:
         return False
-    if holding.r_now >= rule.target_r - NEAR_TARGET_R:
+    target_r = holding.target_r if holding.target_r is not None else rule.target_r
+    if holding.r_now >= target_r - NEAR_TARGET_R:
         return False
     if rule.max_r is not None and holding.r_now > rule.max_r:
         return False
@@ -339,11 +408,20 @@ def measure_rotations(
     """One row per session with a full-book signal. Returns (rows, blocked sessions).
 
     Pure: every input is handed in, so a test can build the answer by hand.
+
+    A book that really rotates (the paper scan, SB-1941) is not a full book that
+    passed: a session with a 'rotate' close already took its one swap, so it is
+    not measured as a swap that never happened; and a holding that was rotated
+    out is never the one paired — its "keep" leg would be the rotation's own
+    sale, not what keeping it did.
     """
     plain = [p for p, _ in positions]
     target_r = Decimal(str(exit_params.get("target_r", 2.0)))
     grace = exit_params.get("indicator_grace_sessions", DEFAULT_GRACE_SESSIONS)
     rule = RotationRule(target_r=target_r, grace_bars=sessions_to_bars(source.timeframe, grace))
+    rotated_on = {
+        p.closed_at.date() for p in plain if is_rotate_exit(p.exit_rule) and p.closed_at is not None
+    }
 
     # The strongest blocked signal per session: one rotation a session at most.
     best: dict[date, tuple[EngineSignal, Instrument]] = {}
@@ -351,6 +429,8 @@ def measure_rotations(
         if signal.acted or open_at(plain, signal.fired_at) < max_positions:
             continue
         day = signal.bar_ts.date()
+        if day in rotated_on:
+            continue
         if day not in best or signal.score > best[day][0].score:
             best[day] = (signal, instrument)
 
@@ -380,6 +460,8 @@ def measure_rotations(
         held: list[tuple[Holding, EnginePosition, int]] = []
         for position, inst in positions:
             if inst.id == instrument.id or open_at([position], signal.fired_at) == 0:
+                continue
+            if is_rotate_exit(position.exit_rule):
                 continue
             marked = holding_at(position, inst, bars.get(inst.id, []), source, signal.bar_ts)
             if marked is not None:

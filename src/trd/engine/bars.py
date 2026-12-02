@@ -14,7 +14,7 @@ bar actually makes.
 
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from trd.errors import TrdError
 from trd.models import Bar, DailyBar, IntradayBar, Quote
@@ -38,12 +38,24 @@ __all__ = [
     "INTRADAY_MINUTES",
     "TIMEFRAMES",
     "BarSource",
+    "at_storage_precision",
     "bars_per_session",
     "bucket_start",
     "day_mode_on_daily_bars",
     "sessions_to_bars",
     "validate_timeframe",
 ]
+
+
+# Prices are stored DECIMAL(24, 8); a quote arrives at whatever precision the
+# provider's float rendered. Compare the two only at the stored precision, or a
+# quote that IS the stored close reads as different from it.
+STORED_PRICE_QUANTUM = Decimal("0.00000001")
+
+
+def at_storage_precision(price: Decimal) -> Decimal:
+    """`price` rounded the way the database stores it (8 dp, half up)."""
+    return price.quantize(STORED_PRICE_QUANTUM, rounding=ROUND_HALF_UP)
 
 
 def bucket_start(moment: datetime, minutes: int) -> datetime:
@@ -141,12 +153,16 @@ class BarSource:
 
         Only applies while the current bar is still synthetic. Once a real bar for
         it exists the quote is refining known-good data, not inventing it.
+
+        Compared at the stored precision: the close was written as DECIMAL(24, 8)
+        and the quote was not, so the prior close re-quoted with more digits than
+        that would otherwise read as a fresh print.
         """
         if quote is None or not bars:
             return True
         if self.stamp(bars[-1]) >= self.current_bucket(now):
             return False
-        return quote.price == bars[-1].close
+        return at_storage_precision(quote.price) == bars[-1].close
 
     def with_live_bar(self, bars: list[Bar], quote: Quote | None, now: datetime) -> list[Bar]:
         """Fold the live quote into the series as the forming bar — the bar the

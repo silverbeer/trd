@@ -3,9 +3,12 @@ from trd.engine.base import REGISTRY, Strategy, StrategySignal, register
 from trd.engine.exits import (
     DEFAULT_EXIT_PARAMS,
     MANUAL_EXIT_RULE,
+    ROTATE_EXIT_NAME,
+    ROTATE_EXIT_RULE,
     ExitDecision,
     ExitRule,
     is_manual_exit,
+    is_rotate_exit,
     missing_rules,
 )
 from trd.engine.exits import REGISTRY as EXIT_REGISTRY
@@ -18,12 +21,15 @@ __all__ = [
     "EXIT_RULES",
     "MANUAL_EXIT_RULE",
     "REGISTRY",
+    "ROTATE_EXIT_NAME",
+    "ROTATE_EXIT_RULE",
     "ExitDecision",
     "ExitRule",
     "Strategy",
     "StrategySignal",
     "evaluate_exits",
     "is_manual_exit",
+    "is_rotate_exit",
     "missing_rules",
     "register",
 ]

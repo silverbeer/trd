@@ -12,6 +12,8 @@ from decimal import Decimal
 from typer.testing import CliRunner
 
 from trd.engine.bars import BarSource
+from trd.engine.exits import DEFAULT_EXIT_PARAMS
+from trd.engine.settlement import CashLedger
 from trd.models import (
     DailyBar,
     EnginePosition,
@@ -26,6 +28,8 @@ from trd.services.rotation import (
     coldest,
     managed_return,
     measure_rotations,
+    rotation_rule,
+    rotation_settings,
     summarize,
 )
 
@@ -284,3 +288,119 @@ def test_cli_reports_json_read_only(cli_env, tmp_path, monkeypatch) -> None:
     doc = json.loads(result.output)
     assert doc["overall"]["label"] == "all"
     assert "caveats" in doc and doc["cost_pct"] == "0.1"
+
+
+# ------------------------------------------------- the rule's shared pieces (SB-1941)
+
+
+def test_rotation_rule_is_the_backtest_rule_from_the_params():
+    """One definition for the backtest and the paper scan: the stricter SB-1938
+    rule, read from the engine's params over the defaults."""
+    params = {"target_r": 3.0, "rotate_max_r": 0.1, "rotate_margin": 0.2}
+    rule = rotation_rule(params, rotation_settings(params))
+    assert rule == RotationRule(
+        target_r=Decimal("3.0"),
+        max_r=Decimal("0.1"),
+        margin=0.2,
+        exempt_at_high=True,
+        exempt_same_session=True,
+    )
+    # A stored config missing the rotate_* keys reads the defaults, not a guess.
+    old = rotation_rule({}, rotation_settings({}))
+    assert old.max_r == Decimal(str(DEFAULT_EXIT_PARAMS["rotate_max_r"]))
+    assert old.margin == DEFAULT_EXIT_PARAMS["rotate_margin"]
+    assert old.target_r == Decimal(str(DEFAULT_EXIT_PARAMS["target_r"]))
+
+
+def test_rotation_settings_are_off_by_default():
+    assert rotation_settings({}).on is False
+    assert rotation_settings({"rotate_min_score": 0.5}).on is True
+
+
+def test_with_pending_counts_a_sale_through_the_bridge_only():
+    """A sale this pass settles T+1: it adds to buying power only through the
+    bridge, which fronts at most what is pending."""
+    cash = CashLedger(capital=Decimal(1000), settled=Decimal(100), unsettled=Decimal(0))
+    after = cash.with_pending(Decimal(900), date(2026, 6, 2))
+    assert after.unsettled == Decimal(900)
+    assert after.pending == [(date(2026, 6, 2), Decimal(900))]
+    assert after.buying_power == Decimal(100)  # no bridge: settled alone
+
+    bridged = cash.model_copy(update={"bridge": Decimal(500)})
+    assert bridged.with_pending(Decimal(900), date(2026, 6, 2)).buying_power == Decimal(600)
+    # Merged into an existing settle date, and ordered.
+    earlier = CashLedger(
+        capital=Decimal(1000),
+        settled=Decimal(0),
+        unsettled=Decimal(50),
+        pending=[(date(2026, 6, 2), Decimal(50))],
+        bridge=Decimal(2000),
+    )
+    merged = earlier.with_pending(Decimal(100), date(2026, 6, 2)).with_pending(
+        Decimal(10), date(2026, 6, 1)
+    )
+    assert merged.pending == [(date(2026, 6, 1), Decimal(10)), (date(2026, 6, 2), Decimal(150))]
+    assert merged.buying_power == Decimal(160)
+
+
+# ------------------------------------- the study on a book that rotates (SB-1941)
+
+
+def test_the_study_skips_a_session_the_engine_really_rotated() -> None:
+    """The paper scan sold COLD for CAND1 at 11:00 on DECIDE (rule 'rotate').
+    CAND2 fired in the same pass, unacted on a full book — but that session
+    already took its one swap, so it is not measured as a second one."""
+    at11 = datetime.combine(day(DECIDE), time(11, 0))
+    i = {1: inst(1, "CAND1"), 2: inst(2, "COLD"), 3: inst(3, "WARM"), 4: inst(4, "CAND2")}
+    cold = held(10, 2, opened=5).model_copy(
+        update={
+            "status": PositionStatus.CLOSED,
+            "closed_at": at11,
+            "exit_price": Decimal("95"),
+            "exit_rule": "rotate",
+        }
+    )
+    warm = held(11, 3, opened=5)
+    cand1 = held(12, 1, opened=DECIDE).model_copy(update={"opened_at": at11})
+    signals = [
+        (signal(1, 1, DECIDE, score=0.9, acted=True), i[1]),
+        (signal(2, 4, DECIDE, score=0.8), i[4]),
+    ]
+    series = {
+        1: bars(FLAT[:26]),
+        2: bars(FLAT[:15] + [95] * 11),
+        3: bars(FLAT[:15] + [99] * 11),
+        4: bars([*FLAT[:21], 104, 108, 108, 108, 108]),
+    }
+    rows, blocked = measure_rotations(
+        signals, [(cold, i[2]), (warm, i[3]), (cand1, i[1])], series, DAILY, PARAMS, 2, 5
+    )
+    assert rows == [] and blocked == 0
+
+
+def test_the_study_never_pairs_a_holding_that_was_rotated_out() -> None:
+    """COLD is the colder holding on DECIDE, but the engine rotated it out two
+    sessions later: its 'keep' leg would be the rotation's own sale. WARM is
+    paired instead."""
+    i = {1: inst(1, "CAND"), 2: inst(2, "COLD"), 3: inst(3, "WARM")}
+    cold = held(10, 2, opened=5, closed=(DECIDE + 2, "95")).model_copy(
+        update={"exit_rule": "rotate"}
+    )
+    warm = held(11, 3, opened=5)
+    series = {
+        1: bars(FLAT[:26]),
+        2: bars(FLAT[:15] + [95] * 11),
+        3: bars(FLAT[:15] + [99] * 11),
+    }
+    rows, blocked = measure_rotations(
+        [(signal(1, 1, DECIDE, score=0.8), i[1])],
+        [(cold, i[2]), (warm, i[3])],
+        series,
+        DAILY,
+        PARAMS,
+        2,
+        5,
+    )
+    assert blocked == 1
+    (row,) = rows
+    assert row.sold is not None and row.sold.symbol == "WARM"

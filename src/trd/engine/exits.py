@@ -64,12 +64,15 @@ DEFAULT_EXIT_PARAMS: dict[str, float] = {
     "regime_vix_max": 0.0,  # block entries while VIX closes above this level
     # Rotation (SB-1539): with the book full, a signal scoring at least this sells
     # the coldest eligible holding (trd.services.rotation.coldest) to take its
-    # slot, at most once a session. 0 = off. BACKTEST ONLY until a sweep shows it
-    # pays: the live scan does not read it, so a live engine is unaffected.
+    # slot, at most once a session. 0 = off. The backtest and the PAPER scan
+    # read it (SB-1941); a live engine refuses it until SB-1949 writes the sell.
     "rotate_min_score": 0.0,
     # Which holding a rotation may sell (SB-1938), read only with it on. Never
-    # one opened this session, nor one whose mark is at its high-water mark.
-    # No swap in the first N minutes of the session (intraday only; 0 = off).
+    # one opened this session, nor one whose mark is at its highest close since
+    # entry (closes, not intraday prints), nor one near its own target.
+    # No swap in the first N minutes of the session (0 = off). The paper scan
+    # applies it on every timeframe; a DAILY backtest decides at the close, so
+    # there it never binds. Whole minutes only.
     "rotate_after_minutes": 60.0,
     # Flat or slipping: the holding's R now is at most this. Losers qualify.
     "rotate_max_r": 0.25,
@@ -85,6 +88,17 @@ DEFAULT_EXIT_PARAMS: dict[str, float] = {
     # BACKTEST ONLY: the live scan does not read it.
     "max_per_symbol": 1.0,
 }
+
+# Knobs read as whole numbers (a minute count, an SMA period). The bag stores
+# floats, and `int()` would silently truncate 0.5 to 0 — which for
+# rotate_regime_sma switches the SPY half of the market check OFF. So a
+# fractional value is refused wherever params come in (SB-1941).
+INTEGER_PARAMS: frozenset[str] = frozenset({"rotate_regime_sma", "rotate_after_minutes"})
+
+
+def fractional_params(values: dict[str, float]) -> list[str]:
+    """The INTEGER_PARAMS in `values` that are not whole numbers, sorted."""
+    return sorted(k for k, v in values.items() if k in INTEGER_PARAMS and not float(v).is_integer())
 
 
 class ExitDecision(BaseModel):
@@ -507,6 +521,20 @@ MANUAL_EXIT_RULE = "manual"
 def is_manual_exit(rule: str | None) -> bool:
     """Whether an exit was a person's decision rather than the strategy's."""
     return rule == MANUAL_EXIT_RULE
+
+
+# The rule recorded when a full book sells its coldest holding to take a stronger
+# signal (`rotate_min_score`, SB-1539/SB-1938; paper scan SB-1941). Not in
+# RULES/REGISTRY either: it is decided by the entry pass, not by `evaluate`. Its
+# trades DO count in the scorecards — the swap is the engine's own decision.
+ROTATE_EXIT_RULE = "rotate"
+# How a report names it; registered rules carry their own `name`.
+ROTATE_EXIT_NAME = "Rotation"
+
+
+def is_rotate_exit(rule: str | None) -> bool:
+    """Whether an exit was a rotation: sold to free its slot for a new signal."""
+    return rule == ROTATE_EXIT_RULE
 
 
 # Exit params that are inert without their rule. A stored config can outlive the

@@ -210,6 +210,13 @@ def test_a_negative_param_is_refused(conn: duckdb.DuckDBPyConnection):
         BacktestService(conn).run(params_override={"stop_atr_mult": -1})
 
 
+def test_a_fractional_integer_knob_is_refused(conn: duckdb.DuckDBPyConnection):
+    """rotate_regime_sma=0.5 would be read as 0 — the SPY check off (SB-1941)."""
+    _configured(conn)
+    with pytest.raises(TrdError, match="rotate_regime_sma: must be a whole number"):
+        BacktestService(conn).run(params_override={"rotate_regime_sma": 0.5})
+
+
 def test_cli_param_flag_reaches_the_replay(cli_env, tmp_path):
     from typer.testing import CliRunner
 
