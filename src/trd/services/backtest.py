@@ -677,14 +677,24 @@ def simulate(
     rotate_opens = SESSION_OPEN_MINUTE + rotate.after_minutes if source.is_intraday else None
     regime_dates = {k: [b.date for b in v] for k, v in regime_series.items()}
     green_on: dict[date, bool] = {}
+    market_on: dict[date, dict[str, list[DailyBar]]] = {}
+
+    def market_as_of(today: date) -> dict[str, list[DailyBar]]:
+        """The SPY/VIX daily bars a decision on `today` may read. A daily walk
+        decides at the close and reads today's bar; an intraday one reads only
+        settled sessions, since today's daily bar is the 16:00 close (SB-1942).
+        One slice for the entry gate and the rotation's check, so they agree."""
+        if today not in market_on:
+            cut = bisect_left if source.is_intraday else bisect_right
+            market_on[today] = {
+                k: v[: cut(regime_dates[k], today)] for k, v in regime_series.items()
+            }
+        return market_on[today]
 
     def market_green(today: date) -> bool:
-        """The rotation's market check, as of `today`, once a session. A daily
-        walk decides at the close and reads today's bar; an intraday one reads
-        only settled sessions, since today's daily bar is not written yet."""
+        """The rotation's market check, as of `today`, once a session."""
         if today not in green_on:
-            cut = bisect_left if source.is_intraday else bisect_right
-            upto = {k: v[: cut(regime_dates[k], today)] for k, v in regime_series.items()}
+            upto = market_as_of(today)
             green_on[today] = regime.is_green(
                 rotate.regime_sma,
                 rotate.vix_max,
@@ -853,13 +863,14 @@ def simulate(
         cutoff = entry_cutoff(exit_params, today)
         too_late = cutoff is not None and minute >= cutoff
         too_early = entry_opens is not None and minute < entry_opens
-        # Same gate the live scanner runs, over the prefix up to today — the
-        # slice is the lookahead guarantee. Shared code, so the two cannot drift.
+        # Same gate the live scanner runs, over what the market had settled by
+        # this bar — the slice is the lookahead guarantee. Shared code, so the
+        # two cannot drift.
         blocked_by_regime = (
             regime.blocks_entries(
                 exit_params,
-                trend_bars=regime.slice_to(regime_series.get(regime.TREND_SYMBOL), today),
-                vix_bars=regime.slice_to(regime_series.get(regime.VIX_SYMBOL), today),
+                trend_bars=market_as_of(today).get(regime.TREND_SYMBOL),
+                vix_bars=market_as_of(today).get(regime.VIX_SYMBOL),
             )
             if regime_on
             else None
