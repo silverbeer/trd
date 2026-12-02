@@ -37,8 +37,9 @@ What a daily bar cannot express, this module decides explicitly:
   swing engine or produce zero trades, and an explicit error beats a silent lie.
 """
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -71,8 +72,8 @@ from trd.services.engine import (
     strategy_stats,
 )
 from trd.services.outcomes import excursion, pooled_capture
-from trd.services.rotation import Holding, coldest
-from trd.timeframes import sessions_to_bars
+from trd.services.rotation import Holding, RotationRule, coldest
+from trd.timeframes import SESSION_OPEN_MINUTE
 
 YOUNG_CAVEAT = (
     "A listing's first sessions carry what no other stretch of its chart does: IPO "
@@ -419,6 +420,53 @@ def _window_stats(
     return out
 
 
+ROTATE_KEYS = (
+    "rotate_min_score",
+    "rotate_after_minutes",
+    "rotate_max_r",
+    "rotate_regime_sma",
+    "rotate_margin",
+)
+
+
+@dataclass(frozen=True)
+class RotationSettings:
+    """The rotation rule's knobs (SB-1539, SB-1938), resolved once so the service
+    that loads the market series and `simulate` that reads them agree."""
+
+    min_score: float
+    after_minutes: int
+    max_r: Decimal
+    regime_sma: int
+    margin: float
+    # The VIX ceiling the market check reads. Taken from regime_vix_max, but
+    # before --no-regime zeroes it: that switch is about the entry gate.
+    vix_max: float
+
+    @property
+    def on(self) -> bool:
+        return self.min_score > 0
+
+
+def rotation_settings(
+    exit_params: Mapping[str, float], vix_max: float | None = None
+) -> RotationSettings:
+    """`exit_params` over DEFAULT_EXIT_PARAMS for the rotate_* keys. A stored
+    config is not merged with the defaults after init, so a home created before
+    a key existed would otherwise read whatever fallback each caller guessed."""
+    p = {k: float(exit_params.get(k, DEFAULT_EXIT_PARAMS[k])) for k in ROTATE_KEYS}
+    if vix_max is None:
+        vix_max = float(exit_params.get("regime_vix_max", DEFAULT_EXIT_PARAMS["regime_vix_max"]))
+    return RotationSettings(
+        min_score=p["rotate_min_score"],
+        after_minutes=int(p["rotate_after_minutes"]),
+        max_r=Decimal(str(p["rotate_max_r"])),
+        regime_sma=int(p["rotate_regime_sma"]),
+        margin=p["rotate_margin"],
+        vix_max=vix_max,
+    )
+
+
 def _in_blackout(earnings: list[date] | None, today: date, days: int) -> bool:
     """Same window as EngineService._earnings_blackout, checked in memory."""
     if not earnings or days <= 0:
@@ -449,6 +497,7 @@ def simulate(
     bridge: Decimal | None = None,
     young_sessions: int = 0,
     young_after: date | None = None,
+    rotate_vix_max: float | None = None,
 ) -> BacktestResult:
     """Walk history forward and run the live rules at every step.
 
@@ -469,6 +518,10 @@ def simulate(
     first daily bar falls after `young_after` (the stored history's horizon, so
     a name that merely predates the backfill is not mistaken for a listing).
     Exits run as ever: a trade opened young is managed to its own end.
+
+    `rotate_vix_max` is the rotation's VIX ceiling when it must differ from
+    `regime_vix_max` — a --no-regime run zeroes that for the entry gate only.
+    None reads `regime_vix_max`.
     """
     source = BarSource.stamper(timeframe)
     if entry_fill is EntryFill.OPEN and not source.is_intraday:
@@ -587,6 +640,9 @@ def simulate(
     closed: list[EnginePosition] = []
     trades: list[BacktestTrade] = []
     entry_reasons: dict[int, str] = {}
+    # The score of the signal that opened each position: the rotation margin
+    # (SB-1938) is measured against it.
+    entry_scores: dict[int, float] = {}
     entry_index: dict[int, int] = {}
     equity: list[EquityPoint] = []
     last_close: dict[str, Decimal] = {}
@@ -605,12 +661,47 @@ def simulate(
     pending: dict[date, Decimal] = {}
     cash_blocked = 0
     # Rotation (SB-1539): off at 0. One swap a session at most, the same bound
-    # the full-book study (trd engine rotation) measures.
-    rotate_min = float(exit_params.get("rotate_min_score", 0.0))
-    rotate_grace = sessions_to_bars(
-        timeframe, float(exit_params.get("indicator_grace_sessions", 3.0))
+    # the full-book study (trd engine rotation) measures. Which holding may go
+    # is SB-1938's rule: not opened this session, not at its high, R at most
+    # rotate_max_r, outscored by rotate_margin, and only on a green market.
+    rotate = rotation_settings(exit_params, rotate_vix_max)
+    rotate_min = rotate.min_score
+    rotate_rule = RotationRule(
+        target_r=Decimal(str(exit_params.get("target_r", 2.0))),
+        max_r=rotate.max_r,
+        margin=rotate.margin,
+        exempt_at_high=True,
+        exempt_same_session=True,
     )
-    rotate_target_r = Decimal(str(exit_params.get("target_r", 2.0)))
+    # Decisions on a daily walk are at the close, so the delay only binds intraday.
+    rotate_opens = SESSION_OPEN_MINUTE + rotate.after_minutes if source.is_intraday else None
+    regime_dates = {k: [b.date for b in v] for k, v in regime_series.items()}
+    green_on: dict[date, bool] = {}
+
+    def market_green(today: date) -> bool:
+        """The rotation's market check, as of `today`, once a session. A daily
+        walk decides at the close and reads today's bar; an intraday one reads
+        only settled sessions, since today's daily bar is not written yet."""
+        if today not in green_on:
+            cut = bisect_left if source.is_intraday else bisect_right
+            upto = {k: v[: cut(regime_dates[k], today)] for k, v in regime_series.items()}
+            green_on[today] = regime.is_green(
+                rotate.regime_sma,
+                rotate.vix_max,
+                trend_bars=upto.get(regime.TREND_SYMBOL),
+                vix_bars=upto.get(regime.VIX_SYMBOL),
+            )
+        return green_on[today]
+
+    def affordable(cost: Decimal, incoming: Decimal = Decimal(0)) -> bool:
+        """The T+1 check an entry must pass: settled cash plus the bridge, which
+        fronts at most what is pending. `incoming` is a sale about to land in
+        pending. Off without settlement, as the entry path always was."""
+        if not settlement:
+            return True
+        pending_total = sum(pending.values(), Decimal(0)) + incoming
+        return cost <= cash + min(bridge or Decimal(0), pending_total)
+
     rotated_on: date | None = None
     rotations = 0
     # Pyramiding (SB-1655): how many positions one name may hold at once. 1 is
@@ -781,6 +872,7 @@ def simulate(
         may_rotate = (
             rotate_min > 0
             and rotated_on != today
+            and (rotate_opens is None or minute >= rotate_opens)
             and len(open_positions) >= max_positions
             and (max_entries_per_day <= 0 or entries_today < max_entries_per_day)
         )
@@ -849,6 +941,7 @@ def simulate(
                 and candidates
                 and candidates[0][0] >= rotate_min
                 and candidates[0][1] not in just_closed
+                and market_green(today)
             ):
                 held_now: list[Holding] = []
                 for held_pid in by_symbol():
@@ -866,10 +959,32 @@ def simulate(
                             sessions_held=position.bars_held,
                             r_now=(mark - position.entry_price) / position.risk_per_share,
                             mark=mark,
+                            entry_score=entry_scores.get(position.id),
+                            at_high=mark >= position.trail_high,
+                            opened_this_session=position.opened_at.date() == today,
                         )
                     )
-                cold = coldest(held_now, rotate_grace, rotate_target_r)
-                if cold is not None:
+                cold = coldest(held_now, rotate_rule, candidates[0][0])
+                # The sale is justified by candidates[0] alone, so it happens only
+                # if that candidate can then be bought: sized, a different name
+                # from the one sold (selling it would block its own re-entry), and
+                # payable by the same T+1 check its entry runs once this sale's
+                # proceeds are pending.
+                top_prefix = candidates[0][3]
+                top_plan = (
+                    plan_entry(top_prefix, position_size, exit_params, sizing_mode)[0]
+                    if cold is not None
+                    else None
+                )
+                if (
+                    cold is not None
+                    and top_plan is not None
+                    and cold.symbol != candidates[0][1]
+                    and affordable(
+                        top_prefix[-1].close * top_plan.quantity,
+                        cold.mark * open_positions[cold.position_id].remaining_quantity,
+                    )
+                ):
                     position = open_positions[cold.position_id]
                     sold = position.remaining_quantity
                     position.book_exit(sold, cold.mark)
@@ -894,7 +1009,10 @@ def simulate(
                     rotated_on = today
                     rotations += 1
                     capacity = 1
-            for _score, symbol, key, prefix, reason in candidates:
+                    # The freed slot is the candidate's that justified the sale,
+                    # never a weaker one that happens to enter first.
+                    candidates = candidates[:1]
+            for score, symbol, key, prefix, reason in candidates:
                 if capacity <= 0:
                     break
                 held = held_count(symbol)
@@ -909,9 +1027,7 @@ def simulate(
                 if plan is None:
                     continue
                 price = prefix[-1].close
-                if settlement and price * plan.quantity > cash + min(
-                    bridge or Decimal(0), sum(pending.values(), Decimal(0))
-                ):
+                if not affordable(price * plan.quantity):
                     # Same place the live scan refuses it: sized, then checked
                     # against settled cash alone. Counted, like the other blocks.
                     cash_blocked += 1
@@ -931,6 +1047,7 @@ def simulate(
                     last_bar_date=today,
                 )
                 entry_reasons[next_id] = reason
+                entry_scores[next_id] = score
                 # The last bar before the trade: the signal bar on a close fill,
                 # the bar before the one filled into on an open fill.
                 entry_index[next_id] = len(prefix) - (2 if entry_fill is EntryFill.OPEN else 1)
@@ -1161,6 +1278,16 @@ class BacktestService:
         if negative:
             raise TrdError(f"Exit params cannot be negative: {', '.join(negative)}.")
         params.update(overrides)
+        # Rotation reads the VIX ceiling the engine is configured with, whatever
+        # --no-regime did to the entry gate's copy above.
+        rotate = rotation_settings(
+            params,
+            vix_max=float(
+                {**config.exit_params, **overrides}.get(
+                    "regime_vix_max", DEFAULT_EXIT_PARAMS["regime_vix_max"]
+                )
+            ),
+        )
 
         regime_series: dict[str, list[DailyBar]] = {}
         if regime.is_configured(params):
@@ -1173,6 +1300,28 @@ class BacktestService:
                         "then 'trd sync --years 10'."
                     )
                 regime_series[symbol] = self.prices.daily_bars(found.id)
+        if rotate.on:
+            # Rotation's market check (SB-1938) fails closed instead of refusing
+            # the run: a series it needs and cannot find means no swap, and the
+            # result says so.
+            needed = [
+                symbol
+                for symbol, wanted in (
+                    (regime.TREND_SYMBOL, rotate.regime_sma > 0),
+                    (regime.VIX_SYMBOL, rotate.vix_max > 0),
+                )
+                if wanted and symbol not in regime_series
+            ]
+            for symbol in needed:
+                found = self.instruments.get_by_symbol(symbol)
+                stored = self.prices.daily_bars(found.id) if found is not None else []
+                if stored:
+                    regime_series[symbol] = stored
+                else:
+                    no_history.append(
+                        f"rotation: no {symbol} bars, so the market is never "
+                        "green and nothing rotates — run 'trd engine init' and 'trd sync'"
+                    )
 
         # The young slice's horizon: the first stored session anywhere. A name
         # whose first bar sits within a week of it predates the backfill, and its
@@ -1206,6 +1355,7 @@ class BacktestService:
             bridge=bridge,
             young_sessions=young_sessions,
             young_after=young_after,
+            rotate_vix_max=rotate.vix_max,
         )
         result.overrides = overrides
         result.skipped = no_history + result.skipped

@@ -43,6 +43,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -87,6 +88,28 @@ class Holding(BaseModel):
     sessions_held: int
     r_now: Decimal
     mark: Decimal
+    # What the rotation RULE (SB-1938) reads beyond the study's view. Defaults
+    # are neutral, so a holding built without them is judged as before.
+    entry_score: float | None = None  # the score of the signal that opened it
+    at_high: bool = False  # mark at/above its high-water mark: still growing
+    opened_this_session: bool = False
+
+
+@dataclass(frozen=True)
+class RotationRule:
+    """Which holdings a rotation may sell. The study uses the grace period and
+    the near-target exclusion only; the backtest rule (SB-1938) adds the rest.
+    None switches a check off."""
+
+    target_r: Decimal
+    grace_bars: int = 0
+    # Flat or slipping: R at most this.
+    max_r: Decimal | None = None
+    # The candidate must outscore the holding's own entry signal by this much.
+    margin: float | None = None
+    # Never sell a holding sitting at its high, or one opened this session.
+    exempt_at_high: bool = False
+    exempt_same_session: bool = False
 
 
 class RotationRow(BaseModel):
@@ -215,16 +238,38 @@ def holding_at(
     )
 
 
-def coldest(holdings: Sequence[Holding], grace_bars: int, target_r: Decimal) -> Holding | None:
-    """The holding a rotation would sell: past its grace, not near its target,
-    lowest R. Shared with the rotation rule (SB-1539) so the measurement and the
+def eligible(holding: Holding, rule: RotationRule, score: float | None = None) -> bool:
+    """Whether `rule` lets a rotation sell `holding` for a signal scoring `score`."""
+    if holding.sessions_held < rule.grace_bars:
+        return False
+    if holding.r_now >= rule.target_r - NEAR_TARGET_R:
+        return False
+    if rule.max_r is not None and holding.r_now > rule.max_r:
+        return False
+    if rule.exempt_at_high and holding.at_high:
+        return False
+    if rule.exempt_same_session and holding.opened_this_session:
+        return False
+    if rule.margin is not None:
+        # Fail closed: a holding with no recorded entry score cannot be outscored.
+        if score is None or holding.entry_score is None:
+            return False
+        # Rounded so 0.7 - 0.4 is the 0.3 it reads as, not 0.29999999999999993.
+        if round(score - holding.entry_score, 9) < rule.margin:
+            return False
+    return True
+
+
+def coldest(
+    holdings: Sequence[Holding], rule: RotationRule, score: float | None = None
+) -> Holding | None:
+    """The holding a rotation would sell: eligible under `rule`, lowest R.
+    Shared with the rotation rule (SB-1539, SB-1938) so the measurement and the
     rule pick the same position."""
-    eligible = [
-        h for h in holdings if h.sessions_held >= grace_bars and h.r_now < target_r - NEAR_TARGET_R
-    ]
-    if not eligible:
+    candidates = [h for h in holdings if eligible(h, rule, score)]
+    if not candidates:
         return None
-    return min(eligible, key=lambda h: (h.r_now, h.position_id))
+    return min(candidates, key=lambda h: (h.r_now, h.position_id))
 
 
 def keep_return(
@@ -298,7 +343,7 @@ def measure_rotations(
     plain = [p for p, _ in positions]
     target_r = Decimal(str(exit_params.get("target_r", 2.0)))
     grace = exit_params.get("indicator_grace_sessions", DEFAULT_GRACE_SESSIONS)
-    grace_bars = sessions_to_bars(source.timeframe, grace)
+    rule = RotationRule(target_r=target_r, grace_bars=sessions_to_bars(source.timeframe, grace))
 
     # The strongest blocked signal per session: one rotation a session at most.
     best: dict[date, tuple[EngineSignal, Instrument]] = {}
@@ -339,7 +384,7 @@ def measure_rotations(
             marked = holding_at(position, inst, bars.get(inst.id, []), source, signal.bar_ts)
             if marked is not None:
                 held.append((marked[0], position, marked[1]))
-        sold = coldest([h for h, _, _ in held], grace_bars, target_r)
+        sold = coldest([h for h, _, _ in held], rule)
         if sold is None:
             rows.append(base.model_copy(update={"entry": entry, "status": "no_eligible"}))
             continue

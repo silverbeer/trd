@@ -41,7 +41,14 @@ def test_show_lists_every_param_with_its_default_and_scope(engine, provider, con
     assert by["trail_atr_mult"].value == 3.0 and by["trail_atr_mult"].changed is False
     assert by["trail_atr_mult"].scope == ParamScope.OPEN
     assert by["stop_atr_mult"].scope == ParamScope.NEW
-    assert by["rotate_min_score"].scope == ParamScope.BACKTEST
+    for key in (
+        "rotate_min_score",
+        "rotate_after_minutes",
+        "rotate_max_r",
+        "rotate_regime_sma",
+        "rotate_margin",
+    ):
+        assert by[key].scope == ParamScope.BACKTEST
 
 
 def test_set_changes_the_bag_in_place_and_keeps_the_config(engine, provider, conn, tmp_path):  # noqa: F811
@@ -87,6 +94,8 @@ def test_setting_the_same_value_writes_nothing(engine, provider, conn, tmp_path)
     [
         ({"trail_mult": 1.5}, "x", "Unknown exit params: trail_mult"),
         ({"rotate_min_score": 0.5}, "x", "backtest only"),
+        ({"rotate_margin": 0.1}, "x", "backtest only"),
+        ({"rotate_regime_sma": 50}, "x", "backtest only"),
         ({"max_per_symbol": 2}, "x", "backtest only"),
         ({"trail_atr_mult": 0}, "x", "greater than 0"),
         ({"trail_atr_mult": -1}, "x", ">= 0"),

@@ -66,6 +66,10 @@ SCOPES: dict[str, ParamScope] = {
     "regime_sma": ParamScope.ENTRY,
     "regime_vix_max": ParamScope.ENTRY,
     "rotate_min_score": ParamScope.BACKTEST,
+    "rotate_after_minutes": ParamScope.BACKTEST,
+    "rotate_max_r": ParamScope.BACKTEST,
+    "rotate_regime_sma": ParamScope.BACKTEST,
+    "rotate_margin": ParamScope.BACKTEST,
     "max_per_symbol": ParamScope.BACKTEST,
 }
 # A zero here is not "off" — it is a stop at the entry price, a target at the

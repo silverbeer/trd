@@ -79,6 +79,35 @@ def blocks_entries(
     return None
 
 
+def is_green(
+    sma_period: int,
+    vix_max: float = 0.0,
+    trend_bars: Sequence[Bar] | None = None,
+    vix_bars: Sequence[Bar] | None = None,
+) -> bool:
+    """True when the market is positively healthy: SPY closes above its
+    `sma_period`-day SMA and, with `vix_max` set, VIX is not above it. Each
+    half is independent: `sma_period` <= 0 drops only the SPY check, `vix_max`
+    <= 0 only the VIX one.
+
+    The opposite stance to `blocks_entries`, on purpose. That gate stops the
+    engine doing its normal job, so a series it cannot see must not halt it.
+    This one licenses something extra — selling a holding to make room
+    (SB-1938) — so a series it cannot see means no licence: missing or short
+    SPY bars, or missing VIX bars when a ceiling is set, are not green.
+    Bars must already be sliced to the moment being evaluated.
+    """
+    if sma_period > 0:
+        if not trend_bars or len(trend_bars) < sma_period:
+            return False
+        sma = last(indicator("sma", trend_bars, period=sma_period)["value"])
+        if sma is None or float(trend_bars[-1].close) <= sma:
+            return False
+    return vix_max <= 0 or (
+        vix_bars is not None and len(vix_bars) > 0 and float(vix_bars[-1].close) <= vix_max
+    )
+
+
 def slice_to(bars: Sequence[DailyBar] | None, as_of: date) -> list[DailyBar]:
     """Bars up to and including `as_of`, for a caller walking history.
 
