@@ -35,14 +35,23 @@ from trd.engine.bars import (
     DAILY,
     INTRADAY_MINUTES,
     BarSource,
+    at_storage_precision,
     day_mode_on_daily_bars,
     sessions_to_bars,
     validate_timeframe,
 )
 from trd.engine.base import StrategyContext, indicator, last
-from trd.engine.exits import MANUAL_EXIT_RULE, exit_quantity, flat_at_on, is_manual_exit
+from trd.engine.exits import (
+    MANUAL_EXIT_RULE,
+    ROTATE_EXIT_RULE,
+    exit_quantity,
+    flat_at_on,
+    fractional_params,
+    is_manual_exit,
+    is_rotate_exit,
+)
 from trd.engine.regime import REGIME_SYMBOLS
-from trd.engine.settlement import CashLedger, Flow, ledger, unsettled_funding
+from trd.engine.settlement import CashLedger, Flow, ledger, settles_on, unsettled_funding
 from trd.engine.temperature import market_temperature
 from trd.errors import ProviderError, TrdError
 from trd.learn import GLOSSARY
@@ -98,7 +107,15 @@ from trd.repos.engine import (
     LetRunRepo,
     OrderIntentRepo,
 )
+from trd.services.engine_config import rotation_active, rotation_refused
 from trd.services.guard import CapTally, GuardService, stuck_intents, waiting_exits
+from trd.services.rotation import (
+    Holding,
+    RotationSettings,
+    coldest,
+    rotation_rule,
+    rotation_settings,
+)
 from trd.timeframes import SESSION_OPEN_MINUTE
 
 DEFAULT_ENGINE_ACCOUNT = "engine-sim"
@@ -119,6 +136,11 @@ ENTRY_CUTOFF_MINUTES = 30
 # flagged, short enough that a rule which cannot fire at all is caught inside
 # the month rather than after two (SB-1341).
 SILENT_STRATEGY_SESSIONS = 10
+
+# A rotation reads the market off settled daily SPY/VIX bars (SB-1941). Older than
+# this many calendar days — a long weekend is four — and the sync has stopped:
+# the check fails closed rather than judge today on a week-old close.
+ROTATE_MARKET_MAX_AGE_DAYS = 5
 
 
 def entry_opens_at(params: dict[str, float]) -> int | None:
@@ -269,6 +291,19 @@ class ManualClose(BaseModel):
     removed: str | None = None
 
 
+class ScanRotation(BaseModel):
+    """The one swap a paper scan made on a full book (SB-1941): which holding it
+    sold, at what R, and the signal it made room for."""
+
+    sold: str
+    sold_r: Decimal
+    bought_for: str
+    score: float
+    # The score of the signal that opened the holding — what `rotate_margin`
+    # was measured against.
+    entry_score: float | None = None
+
+
 class ScanResult(BaseModel):
     run_id: int
     at: datetime
@@ -299,6 +334,9 @@ class ScanResult(BaseModel):
     # SB-1735: SELL intents this pass's sweep expired — a stop or exit whose
     # approval lapsed unanswered. The position is still open.
     expired_exits: list[OrderIntentRow] = []
+    # SB-1941: the full-book swap this pass made, or None. Why one did NOT happen
+    # is a line in `skipped`, written only when the top candidate scored enough.
+    rotation: ScanRotation | None = None
 
     @property
     def quiet(self) -> bool:
@@ -573,6 +611,14 @@ class EngineService:
         refused = day_mode_on_daily_bars(timeframe, int(params.get("flat_at_minute", 0)))
         if refused:
             raise TrdError(f"{refused} Pass --timeframe {'/'.join(INTRADAY_MINUTES)}.")
+        # The same refusals 'trd engine config set' applies (SB-1941): a whole
+        # number where one is read, and no rotation where the scan cannot run one.
+        fractional = fractional_params(params)
+        if fractional:
+            raise TrdError(f"{', '.join(fractional)}: must be a whole number.")
+        refused = rotation_refused(params, mode == EngineMode.LIVE)
+        if refused:
+            raise TrdError(refused)
 
         if mode == EngineMode.LIVE:
             account = existing or self.accounts.create(account_name, AccountType.REAL)
@@ -1443,6 +1489,226 @@ class EngineService:
             prior.append((txn.executed_at.date(), txn.side, txn.quantity, txn.price, txn.fees))
         return None
 
+    def _rotation_market(self, settings: RotationSettings, today: date) -> str | None:
+        """Why the market is not green enough to rotate (SB-1941), or None.
+
+        Read off SETTLED daily bars only — dated before today — because a scan
+        runs mid-session and today's daily bar is the 16:00 close it has not
+        seen. The daily backtest decides at the close and reads today's bar; an
+        intraday one reads the prior close, as this does (SB-1942). Fail closed:
+        a series the check needs that is missing, short or more than
+        ROTATE_MARKET_MAX_AGE_DAYS old is no licence to sell.
+        """
+        wanted = [
+            (regime.TREND_SYMBOL, settings.regime_sma > 0),
+            (regime.VIX_SYMBOL, settings.vix_max > 0),
+        ]
+        upto: dict[str, list[DailyBar]] = {}
+        for symbol, needed in wanted:
+            if not needed:
+                continue
+            if self.instruments.get_by_symbol(symbol) is None:
+                return (
+                    f"{symbol} is not registered, so the market is never green — run "
+                    "'trd engine init' to register the regime instruments, then 'trd sync'"
+                )
+            bars = [b for b in self.regime_bars(symbol) if b.date < today]
+            if not bars:
+                return f"no settled {symbol} bars, so the market is never green — run 'trd sync'"
+            age = (today - bars[-1].date).days
+            if age > ROTATE_MARKET_MAX_AGE_DAYS:
+                return (
+                    f"{symbol}'s newest bar is {bars[-1].date} ({age} days old) — too stale "
+                    "to call the market green; run 'trd sync'"
+                )
+            if symbol == regime.TREND_SYMBOL and len(bars) < settings.regime_sma:
+                return (
+                    f"only {len(bars)} settled {symbol} bars, needs {settings.regime_sma} for "
+                    f"its {settings.regime_sma}-day — run 'trd sync --full'"
+                )
+            upto[symbol] = bars
+        if regime.is_green(
+            settings.regime_sma,
+            settings.vix_max,
+            trend_bars=upto.get(regime.TREND_SYMBOL),
+            vix_bars=upto.get(regime.VIX_SYMBOL),
+        ):
+            return None
+        checks = []
+        if settings.regime_sma > 0:
+            checks.append(f"{regime.TREND_SYMBOL} above its {settings.regime_sma}-day")
+        if settings.vix_max > 0:
+            checks.append(f"VIX at or below {settings.vix_max:g}")
+        return f"market not green on the last close (needs {' and '.join(checks)})"
+
+    def _rotate(
+        self,
+        config: EngineConfig,
+        account: Account,
+        quotes: dict[str, Quote],
+        today: date,
+        now: datetime,
+        candidates: list[tuple[float, Instrument, list[Bar], int | None, ScanSignal]],
+        just_closed: set[int],
+        result: ScanResult,
+    ) -> tuple[float, Instrument, list[Bar], int | None, ScanSignal] | None:
+        """Sell the coldest eligible holding for the top-ranked candidate, on a
+        PAPER engine with a full book (SB-1941). Returns that candidate when the
+        sale was booked — the freed slot is its alone — else None.
+
+        The same rule the backtest replays (`rotation_rule`, `coldest`), and the
+        same guard: the sale is justified by the top candidate alone, so it
+        happens only if that candidate can then be bought — sized, another name,
+        and payable under the T+1 ledger with this sale's proceeds pending. Any
+        failure sells nothing. `candidates` must already be ranked.
+
+        Where it cannot match the backtest exactly, it says so: the scan marks a
+        holding at its live quote and judges "at its high" against settled
+        closes since entry, while a daily backtest marks at today's close with
+        today's close in that high — the same rule, read before the close
+        instead of at it. The market check reads yesterday's close (as an
+        intraday backtest does), and a daily scan's many passes a session are
+        one decision point in the backtest, hence the closed-today guard.
+
+        Why no swap happened is one `skipped` line, written only once the top
+        candidate cleared rotate_min_score: below it there was nothing to swap
+        for, and a line on every pass would bury the ones that matter.
+        """
+        settings = rotation_settings(config.exit_params)
+        if not settings.on or not candidates:
+            return None
+        top = candidates[0]
+        score, instrument, bars, _signal_id, scan_signal = top
+        if score < settings.min_score:
+            return None
+        head = f"rotation: none for {instrument.symbol} (score {score:.2f})"
+        if instrument.id in just_closed:
+            result.skipped.append(f"{head} — an exit closed it on this bar")
+            return None
+        source = self.bars(config)
+        # A daily backtest decides once per session, so a name closed on that
+        # session is never bought back by its rotation (`just_closed` per stamp).
+        # A daily scan runs many passes a session: the same guard reads today.
+        if not source.is_intraday and instrument.id in self.positions.instruments_closed_on(
+            account.id, today
+        ):
+            result.skipped.append(
+                f"{head} — a position in it was closed earlier today; a daily engine "
+                "does not buy a name back the session it sold it"
+            )
+            return None
+        opens = SESSION_OPEN_MINUTE + settings.after_minutes
+        if now.hour * 60 + now.minute < opens:
+            result.skipped.append(f"{head} — not before {opens // 60:02d}:{opens % 60:02d}")
+            return None
+        if self.positions.count_closed_on(account.id, today, ROTATE_EXIT_RULE):
+            result.skipped.append(f"{head} — already rotated today (once a session)")
+            return None
+        not_green = self._rotation_market(settings, today)
+        if not_green is not None:
+            result.skipped.append(f"{head} — {not_green}")
+            return None
+
+        # The book as the exits left it: closed positions are gone, and one a
+        # rule only trimmed this pass is excluded — it already exited once.
+        let_run = self.let_run.ids()
+        trimmed = {fill.symbol for fill in result.closed}
+        held: dict[int, tuple[EnginePosition, Instrument]] = {}
+        holdings: list[Holding] = []
+        for position, inst in self.positions.list_open(account.id):
+            if (
+                is_human(position.strategy)
+                or position.id in let_run
+                or inst.symbol in trimmed
+                or position.risk_per_share <= 0
+            ):
+                continue
+            quote = quotes.get(inst.symbol)
+            stored = source.stored(inst.id)
+            if source.quote_is_stale(stored, quote, now):
+                continue  # no fresh print to sell it at
+            assert quote is not None
+            mark = quote.price
+            # Its high is judged on CLOSES — the entry price and every settled
+            # bar's close since the entry — not on trail_high, which every pass
+            # ratchets with an intraday quote. The backtest's high is its bars'
+            # closes (daily bars on a daily engine), so a holding that spiked at
+            # 11:00 and faded is still "at its high" to both if no close beat it.
+            # The mark is compared at the stored precision of those closes.
+            closes = [
+                bar.close
+                for bar in source.settled(stored, now)
+                if source.bar_end(bar) > position.opened_at
+            ]
+            close_high = max([position.entry_price, *closes])
+            signal = self.signals.by_id(position.signal_id) if position.signal_id else None
+            held[position.id] = (position, inst)
+            holdings.append(
+                Holding(
+                    position_id=position.id,
+                    symbol=inst.symbol,
+                    strategy=position.strategy,
+                    sessions_held=position.bars_held,
+                    r_now=(mark - position.entry_price) / position.risk_per_share,
+                    mark=mark,
+                    # The score it was taken on (`_mark_acted` stores it).
+                    entry_score=signal.score if signal is not None else None,
+                    at_high=at_storage_precision(mark) >= close_high,
+                    opened_this_session=position.opened_at.date() == today,
+                    # Its own target: target_r reaches new entries only.
+                    target_r=(position.target_price - position.entry_price)
+                    / position.risk_per_share,
+                )
+            )
+        cold = coldest(holdings, rotation_rule(config.exit_params, settings), score)
+        if cold is None:
+            result.skipped.append(f"{head} — no eligible holding to sell")
+            return None
+        if cold.symbol == instrument.symbol:
+            result.skipped.append(f"{head} — the coldest holding is the same name")
+            return None
+        plan, _skip = plan_entry(bars, config.position_size, config.exit_params, config.sizing_mode)
+        if plan is None:
+            result.skipped.append(f"{head} — the replacement cannot be sized")
+            return None
+        position, sold_instrument = held[cold.position_id]
+        sold = position.remaining_quantity
+        if config.capital is not None:
+            cost = plan.quantity * bars[-1].close
+            after = self._ledger(config, account, today).with_pending(
+                cold.mark * sold, settles_on(today)
+            )
+            if cost > after.buying_power:
+                # Buying power floored to the cent: never print more than there is.
+                power = after.buying_power.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                result.skipped.append(
+                    f"{head} — the replacement is unaffordable: ${cost:,.2f} needed, "
+                    f"${power:,.2f} buying power with {cold.symbol}'s sale pending (T+1)"
+                )
+                return None
+
+        entry = f"{cold.entry_score:.2f}" if cold.entry_score is not None else "?"
+        reason = (
+            f"rotated out at {cold.r_now:+.2f}R for {instrument.symbol} "
+            f"(score {score:.2f} vs entry {entry})"
+        )
+        fill = self._exit_fill(
+            position, sold_instrument, sold, cold.mark, reason, ROTATE_EXIT_RULE, now
+        )
+        self._book_paper_exit(
+            account, position, sold_instrument, sold, cold.mark, now, reason, ROTATE_EXIT_RULE
+        )
+        result.closed.append(fill)
+        just_closed.add(sold_instrument.id)
+        result.rotation = ScanRotation(
+            sold=cold.symbol,
+            sold_r=cold.r_now,
+            bought_for=scan_signal.symbol,
+            score=score,
+            entry_score=cold.entry_score,
+        )
+        return top
+
     def _run_entries(
         self,
         config: EngineConfig,
@@ -1624,6 +1890,7 @@ class EngineService:
                 )
 
         capacity = config.max_positions - engine_held
+        budget_left = True
 
         # The per-session entry budget. Applied *after* the strategies have run and
         # their signals been stored, deliberately: a signal blocked by the budget
@@ -1649,6 +1916,7 @@ class EngineService:
                     )
                 )
             capacity = min(capacity, remaining)
+            budget_left = remaining > 0
 
         # The kill switch. Applied here, after the signals are stored, for the
         # budget's reason: a halted engine's signals are still real signals, and
@@ -1659,6 +1927,28 @@ class EngineService:
                 f"HALTED — no buy intents ({wanted} name(s) passed over): {guard.halt_reason}"
             )
             capacity = 0
+
+        candidates.sort(key=lambda c: (-c[0], c[1].symbol))
+        # Rotation (SB-1941): a FULL book may sell its coldest holding for the
+        # top-ranked candidate, once a session. Paper swing engines in write mode
+        # only — a dry run books no fills, a live engine does not rotate until the
+        # sell intent exists (SB-1949), and a day engine's holdings are all from
+        # this session. Exactly full: an over-full book (max lowered after the
+        # fact) must shrink, not swap. Not when the budget is what binds: a spent
+        # budget is not a full book. Not while halted.
+        if (
+            paper
+            and rotation_active(config.exit_params, config.is_live)
+            and engine_held == config.max_positions
+            and budget_left
+            and not (guard is not None and guard.halted)
+        ):
+            top = self._rotate(config, account, quotes, today, now, candidates, just_closed, result)
+            if top is not None:
+                # The freed slot is the candidate's that justified the sale, never
+                # a weaker one that happens to enter first.
+                candidates = [top]
+                capacity = 1
 
         result.capacity = max(0, capacity)
         if capacity <= 0 or not paper:
@@ -1678,7 +1968,6 @@ class EngineService:
         # stays recorded and unacted.
         cash = self._ledger(config, account, today) if config.capital is not None else None
 
-        candidates.sort(key=lambda c: (-c[0], c[1].symbol))
         taken: set[int] = set()
         for _score, instrument, bars, signal_id, scan_signal in candidates:
             if capacity <= 0:
@@ -1822,7 +2111,9 @@ class EngineService:
         result: ScanResult,
     ) -> None:
         if signal_id is not None:
-            self.signals.mark_acted(signal_id)
+            # The score this pass ranked and took it on, which can differ from
+            # the bar's first firing that created the row (SB-1941).
+            self.signals.mark_acted(signal_id, scan_signal.score)
         for stored in result.signals:
             if stored.symbol == instrument.symbol and stored.strategy == scan_signal.strategy:
                 stored.acted = True
@@ -2308,6 +2599,17 @@ class EngineService:
             entries_today=self._entries_on(config, account, date.today()),
             regime_sma=int(config.exit_params.get("regime_sma", 0)),
             regime_vix_max=float(config.exit_params.get("regime_vix_max", 0)),
+            rotate_min_score=rotation_settings(config.exit_params).min_score,
+            rotated_today=next(
+                (
+                    f"{instrument.symbol}: {p.exit_reason}"
+                    for p, instrument in closed_pairs
+                    if is_rotate_exit(p.exit_rule)
+                    and p.closed_at is not None
+                    and p.closed_at.date() == date.today()
+                ),
+                None,
+            ),
             capital=config.capital,
             cash_settled=cash.settled if cash is not None else None,
             cash_unsettled=cash.unsettled if cash is not None else None,
@@ -2516,8 +2818,8 @@ class EngineService:
 
 
 def scan_events(result: ScanResult) -> list[dict]:
-    """One flat dict per thing that happened, ordered closes -> opens -> intents ->
-    signals -> summary. Emitted as NDJSON for log shipping, so each event is
+    """One flat dict per thing that happened, ordered closes -> rotate -> opens ->
+    intents -> signals -> summary. Emitted as NDJSON for log shipping, so each event is
     independently queryable instead of buried in a rendered table.
 
     Money is floats here on purpose: this is telemetry headed for a dashboard, not
@@ -2542,6 +2844,18 @@ def scan_events(result: ScanResult) -> list[dict]:
                 "pnl": num(fill.pnl),
                 "r_multiple": num(fill.r_multiple),
                 "reason": fill.reason,
+            }
+        )
+    if result.rotation is not None:
+        events.append(
+            {
+                "ev": "rotate",
+                "ts": stamp,
+                "sold": result.rotation.sold,
+                "sold_r": num(result.rotation.sold_r),
+                "bought_for": result.rotation.bought_for,
+                "score": result.rotation.score,
+                "entry_score": result.rotation.entry_score,
             }
         )
     for fill in result.opened:

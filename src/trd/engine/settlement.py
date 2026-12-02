@@ -92,6 +92,17 @@ class CashLedger(BaseModel):
         exactly what a cash account may not spend, so they are left untouched."""
         return self.model_copy(update={"settled": self.settled - amount})
 
+    def with_pending(self, amount: Decimal, settles: date) -> "CashLedger":
+        """The ledger after a sale in this same pass whose `amount` of proceeds
+        settles on `settles`. Unsettled, so it adds to buying power only through
+        the bridge: `settled + min(bridge, unsettled + amount)`. What a rotation
+        (SB-1941) asks before it sells: could the replacement be paid for then?"""
+        merged = dict(self.pending)
+        merged[settles] = merged.get(settles, Decimal(0)) + amount
+        return self.model_copy(
+            update={"unsettled": self.unsettled + amount, "pending": sorted(merged.items())}
+        )
+
     def shortfall(self, symbol: str, cost: Decimal) -> str:
         """Why an entry costing `cost` was refused, naming when cash arrives.
 

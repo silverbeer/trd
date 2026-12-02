@@ -2622,6 +2622,30 @@ def engine_status_renderables(status: EngineStatus) -> list[RenderableType]:
         )
     else:
         rules.add_row("regime gate", "off")
+    # SB-1941. A live engine with the knob set does NOT rotate (SB-1949), and
+    # saying "on" there would describe a sale that never happens.
+    if status.rotate_min_score <= 0:
+        rules.add_row("rotation", "off")
+    elif status.mode == EngineMode.LIVE:
+        rules.add_row(
+            "[yellow]rotation[/yellow]",
+            f"[yellow]set ({status.rotate_min_score:g}) but NOT active — the live scan "
+            "does not rotate yet (SB-1949)[/yellow]",
+        )
+    elif status.flat_at_minute > 0:
+        rules.add_row(
+            "[yellow]rotation[/yellow]",
+            f"[yellow]set ({status.rotate_min_score:g}) but NOT active — a day engine's "
+            "holdings are all from this session, which a rotation never sells[/yellow]",
+        )
+    else:
+        rules.add_row(
+            "rotation",
+            f"on — a full book swaps its coldest holding for a signal scoring "
+            f"≥ {status.rotate_min_score:g}, once a session",
+        )
+    if status.rotated_today:
+        rules.add_row("rotated today", escape(status.rotated_today))
     out.append(rules)
 
     data = Table(title="Data", title_justify="left", show_header=False, box=None)

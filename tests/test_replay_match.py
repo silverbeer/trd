@@ -210,3 +210,66 @@ def test_an_open_fill_is_refused_on_daily_bars() -> None:
 
     with pytest.raises(TrdError, match="intraday"):
         run({"AAA": breakout_series()}, entry_fill=EntryFill.OPEN)
+
+
+# ------------------------------------------------------- rotations (SB-1941)
+
+
+@pytest.mark.parametrize(
+    ("live_rule", "replay_rule", "excluded"),
+    [
+        # Both books rotated AAA out: set aside, pair and all.
+        (
+            "rotate",
+            "rotate",
+            {"rotated out (rotate)": 1, "replay twin of a rotation": 1},
+        ),
+        # Only the replay rotated it: still a swap, not entry or exit timing.
+        ("stop", "rotate", {"live twin of a replay rotation": 1}),
+    ],
+)
+def test_replay_match_sets_a_rotation_aside_with_its_twin(
+    monkeypatch, live_rule, replay_rule, excluded
+):
+    from types import SimpleNamespace
+
+    from trd.services import replay_match
+
+    bars = session({(10, 10): "89"})
+    closed = [
+        (live(exit_price="98", rule=live_rule, pid=1), SimpleNamespace(symbol="AAA")),
+        (live(exit_price="89", rule="stop", pid=2), SimpleNamespace(symbol="BBB")),
+    ]
+    trades = [
+        replayed(symbol="AAA", r="-0.2", rule=replay_rule),
+        replayed(symbol="BBB", r="-1.1"),
+    ]
+
+    class _Source(replay_match.BarSource):
+        def stored(self, instrument_id, limit=None):
+            return bars
+
+    class _Backtest:
+        def __init__(self, conn):
+            pass
+
+        def run(self, **kw):
+            return SimpleNamespace(trades=trades, end=OPENED.date(), skipped=[])
+
+    monkeypatch.setattr(replay_match, "BarSource", _Source)
+    monkeypatch.setattr(replay_match, "BacktestService", _Backtest)
+    service = replay_match.ReplayMatchService.__new__(replay_match.ReplayMatchService)
+    service.conn = None  # type: ignore[assignment]
+    service.prices = None  # type: ignore[assignment]
+    service.configs = SimpleNamespace(  # type: ignore[assignment]
+        get=lambda: SimpleNamespace(timeframe="5m", exit_params=DAY, account_id=1)
+    )
+    service.positions = SimpleNamespace(list_closed=lambda account_id: closed)  # type: ignore[assignment]
+
+    result = service.run(start=OPENED.date())
+
+    # Only BBB is compared: no rotation shows up as entry, exit or selection.
+    assert (result.live_trades, result.replay_trades, result.matched) == (1, 1, 1)
+    assert result.replay_only_by_strategy == {} and result.live_only_by_strategy == {}
+    assert result.excluded == excluded
+    assert abs(result.residual_r) < 1e-9

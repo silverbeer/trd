@@ -396,8 +396,13 @@ trd engine config set -p KEY=V [-p ...] --reason TEXT [--json]
                                       # activation, max_sessions, rsi_exit, indicator grace)
                                       # reach trades already on at the next scan; stop_atr_mult/
                                       # target_r reach NEW entries only (stored at entry).
-                                      # Backtest-only knobs (rotate_*, max_per_symbol)
-                                      # refused. --reason required; each change appended to
+                                      # rotate_* are 'open positions' (the PAPER scan
+                                      # rotates, SB-1941), 'inactive on this engine' on a
+                                      # live or day engine, where rotate_min_score > 0 is
+                                      # refused (live until SB-1949); with rotation on,
+                                      # regime_vix_max reaches open positions too. Integer
+                                      # knobs refuse fractions. Backtest-only
+                                      # max_per_symbol refused. --reason required; each change appended to
                                       # TRD_HOME/engine-config-changes.jsonl. Measure first with
                                       # what-if. MEASURED 2026-11-27, swing (181 real entries):
                                       # trail_atr_mult 1.5 +0.045R t=2.0, capture 10% -> 21%,
@@ -539,6 +544,10 @@ trd engine cash [--set AMOUNT | --off] [--json]
 trd engine status [--json]            # what this engine is + whether it's healthy: build, DB, rule set,
                                       # capacity, bar depth, last scan. No network — answers when yfinance doesn't
                                       # also: realized / unrealized / NET (all three, never the total alone)
+                                      # Rule set: a 'rotation' line (off / on at min score /
+                                      # set but NOT active on live or a day engine) and
+                                      # 'rotated today';
+                                      # --json rotate_min_score, rotated_today (SB-1941)
                                       # names short of a rule's warm-up are listed PER RULE (SB-1433):
                                       # 'CBRS(113): breakout active · momentum need 201'. Entries gate
                                       # per strategy, so only a name no rule clears is "not tradable
@@ -739,17 +748,48 @@ trd engine rotation [--cost 0.1] [--start ISO] [--end ISO] [-n 10] [--json]
                                       # NOT significant. 'coldest' is shared with the rotation
                                       # rule (SB-1539) so the study and the rule pick alike —
                                       # the study keeps grace + near-target only
-                                      # -p rotate_min_score=S (backtest/sweep ONLY, SB-1539; 0 =
-                                      # off): with the book full, a signal scoring >= S sells
-                                      # the coldest eligible holding at the bar's close (rule
-                                      # 'rotate'), once a session; 'rotations' in the result.
-                                      # The live scan does NOT read it; what-if refuses it.
+                                      # -p rotate_min_score=S (SB-1539; 0 = off): with the
+                                      # book full, a signal scoring >= S sells the coldest
+                                      # eligible holding at the bar's close (rule 'rotate'),
+                                      # once a session; 'rotations' in the result. what-if
+                                      # refuses it, and leaves a 'rotate' exit out of its
+                                      # actual arm and replay error (as 'manual').
+                                      # PAPER SCAN (SB-1941): 'engine config set -p
+                                      # rotate_min_score=S' turns it on for a paper engine —
+                                      # same rule (rotation_rule/coldest) and guard, sells at
+                                      # the quote via _book_paper_exit, then only that top
+                                      # candidate may fill the slot. Write mode only (a
+                                      # --no-paper dry run books no fills — it still records
+                                      # the run, signals and position progress), never
+                                      # halted, not when the entry budget binds, only on a
+                                      # book EXACTLY full (an over-full one shrinks), not on a
+                                      # day engine (init/config set refuse it there); once a
+                                      # session (a 'rotate' close today). A daily engine never
+                                      # rotates INTO a name closed earlier that session, as
+                                      # the daily backtest. Market: SPY/VIX bars dated
+                                      # BEFORE today (the daily backtest reads TODAY's close,
+                                      # the scan and an intraday backtest yesterday's), fail
+                                      # closed past 5 days old. Human and let-run positions are
+                                      # never sold. Scan: 'rotation' in --json, a 'rotate'
+                                      # NDJSON event, one 'rotation: none for X' skipped line
+                                      # once the top scored >= S. A LIVE engine does not
+                                      # rotate until SB-1949 writes the sell intent (init and
+                                      # config set refuse rotate_min_score > 0 there; a stored
+                                      # value blocks nothing else). Rotation trades COUNT in
+                                      # report/review; replay-match sets them and their twins
+                                      # aside (as 'manual'); the study ('engine rotation')
+                                      # skips sessions that really rotated and never pairs a
+                                      # rotated-out holding. A taken signal's stored score is
+                                      # the score it was TAKEN on (the margin reads it)
                                       # ELIGIBLE (SB-1938), all of: not opened this session; not
-                                      # at its high-water mark (still growing); R <= rotate_max_r
-                                      # (0.25; losers qualify); not within 0.5R of target; the
+                                      # at its high (mark >= max(entry, settled closes since
+                                      # entry) — CLOSES, never intraday quotes, both sides);
+                                      # R <= rotate_max_r (0.25; losers qualify); not within
+                                      # 0.5R of its OWN target (stored target, in R); the
                                       # candidate's score beats the holding's ENTRY score by
                                       # rotate_margin (0.30); >= rotate_after_minutes (60) past
-                                      # 09:30 (intraday only); market green = SPY above its
+                                      # 09:30 (backtest: intraday only; the scan: every
+                                      # timeframe, on the ET clock); market green = SPY above its
                                       # rotate_regime_sma-day (100; 0 = no SPY check) and VIX
                                       # not above regime_vix_max when set (its own half: kept
                                       # at sma 0 and under --no-regime) — FAIL CLOSED: a
@@ -757,8 +797,8 @@ trd engine rotation [--cost 0.1] [--start ISO] [--end ISO] [-n 10] [--json]
                                       # Sells only for the top candidate, and only if it can
                                       # then be bought (sized, another name, payable under
                                       # T+1 with the sale pending); the slot is its alone.
-                                      # All rotate_* are backtest-only; a stored config
-                                      # missing them reads DEFAULT_EXIT_PARAMS. The figures
+                                      # A stored config missing any rotate_* reads
+                                      # DEFAULT_EXIT_PARAMS. The figures
                                       # below used the SB-1539 rule (indicator grace, no
                                       # regime/margin/max_r/high)
                                       # MEASURED 2026-11-04: swing (10 slots, 10y, 3,742

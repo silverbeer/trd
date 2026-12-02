@@ -96,6 +96,9 @@ class EngineSignal(BaseModel):
     bar_ts: datetime
     fired_at: datetime
     price: Decimal
+    # A passed signal: the score at the bar's first firing. A TAKEN one: the
+    # score it was taken on, rewritten when acted (SB-1941) — a later pass on the
+    # same bar can rank, and buy, on a different score than the first.
     score: float
     reason: str
     acted: bool = False
@@ -708,6 +711,12 @@ class EngineStatus(BaseModel):
     # Market-regime gate on new entries. 0 = off, which is the default.
     regime_sma: int = 0
     regime_vix_max: float = 0.0
+    # Rotation (SB-1941): a full book may sell its coldest holding for a signal
+    # scoring at least this, once a session. 0 = off. Paper only: a live engine
+    # does not rotate until SB-1949, whatever this says.
+    rotate_min_score: float = 0.0
+    # Today's rotation, as "SOLD: <its exit reason>", or None.
+    rotated_today: str | None = None
     # The T+1 settled-cash ledger. capital None = off, and then all four are None.
     # Settled is buying power; unsettled is sale proceeds a cash account may not
     # spend until the next settle date.
