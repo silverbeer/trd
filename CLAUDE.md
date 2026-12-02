@@ -810,6 +810,9 @@ trd engine backtest --settlement/--no-settlement
                                       # The T+1 rule costs no measurable edge
 trd engine backtest --regime/--no-regime        # same history with the regime gate on and off —
                                       # the comparison the gate should be judged on, never assumed
+                                      # Intraday walks gate on the PRIOR session's SPY/VIX close,
+                                      # as a live scan does; daily walks on today's (SB-1942).
+                                      # Day-engine regime backtests before it read today's close
                                       # replay the rules against stored history — same scorecard as
                                       # 'report', hundreds of trades per run. Needs 'trd sync
                                       # --years 10'. Day-mode engines backtest on their intraday

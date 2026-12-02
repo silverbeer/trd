@@ -1056,6 +1056,50 @@ def test_rotation_market_check_intraday_never_reads_todays_daily_bar(monkeypatch
     assert _rotate(book, spy=_spy_turning(yesterday, up=True), timeframe="5m").rotations == 1
 
 
+def _gated(book: Mapping[str, Sequence[Bar]], spy: list[DailyBar], timeframe: str = DAILY) -> int:
+    """Entries taken with the regime entry gate on SPY's 100-day."""
+    params = {**DEFAULT_EXIT_PARAMS, "regime_sma": 100.0, "regime_vix_max": 0.0}
+    result = run(
+        book,
+        strategies=["scripted"],
+        max_positions=1,
+        exit_params=params,
+        timeframe=timeframe,
+        regime_bars={"SPY": spy},
+    )
+    return _entries(result)
+
+
+def test_regime_gate_intraday_reads_yesterdays_close_not_todays(monkeypatch):
+    """SB-1942: a 09:35 scan has yesterday's settled close, never the 16:00 one.
+    The intraday walk's entry gate must decide off the same, either way."""
+    from tests.test_engine import make_intraday_bars
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    vols = [7 if i == SECOND_SESSION + 1 else 1_000 for i in range(156)]  # 09:35, 09-13
+    book = {"HOT": list(make_intraday_bars([50.0] * 156, volumes=vols))}
+    today, yesterday = date(2024, 9, 13), date(2024, 9, 12)
+    # Yesterday under the 100-day, today's close jumps above it: still blocked.
+    assert _gated(book, _spy_turning(today, up=True), timeframe="5m") == 0
+    # Yesterday above, today's close crashes under: the entry goes through.
+    assert _gated(book, _spy_turning(today, up=False), timeframe="5m") == 1
+    # The same jump one session earlier is settled, and does count.
+    assert _gated(book, _spy_turning(yesterday, up=True), timeframe="5m") == 1
+    assert _gated(book, _spy_turning(yesterday, up=False), timeframe="5m") == 0
+
+
+def test_regime_gate_daily_reads_the_close_it_decides_at(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    book = _pyramid_book(signal_days=(15,))
+    signal_day = date(2024, 1, 16)  # day 15
+    # A daily walk decides at the close, so the signal day's own SPY bar counts.
+    assert _gated(book, _spy_turning(signal_day, up=True)) == 1
+    assert _gated(book, _spy_turning(signal_day, up=False)) == 0
+
+
 def _vix(level: float, last: date = date(2024, 1, 30), n: int = 60) -> list[DailyBar]:
     return [bar(last - timedelta(days=n - 1 - i), level, level, level, level) for i in range(n)]
 
