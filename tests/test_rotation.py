@@ -22,6 +22,7 @@ from trd.models import (
 )
 from trd.services.rotation import (
     Holding,
+    RotationRule,
     coldest,
     managed_return,
     measure_rotations,
@@ -105,22 +106,79 @@ def test_managed_return_takes_whichever_level_is_touched_first() -> None:
     assert managed_return(flat, entry, risk, Decimal(2)) == (Decimal("0.02"), "horizon")
 
 
-def test_coldest_skips_the_grace_period_and_trades_near_target() -> None:
-    def h(pid: int, r: str, sessions: int) -> Holding:
-        return Holding(
-            position_id=pid,
-            symbol=f"S{pid}",
-            strategy="x",
-            sessions_held=sessions,
-            r_now=Decimal(r),
-            mark=Decimal(1),
-        )
+def _h(pid: int, r: str, sessions: int = 5, **extra) -> Holding:
+    return Holding(
+        position_id=pid,
+        symbol=f"S{pid}",
+        strategy="x",
+        sessions_held=sessions,
+        r_now=Decimal(r),
+        mark=Decimal(1),
+        **extra,
+    )
 
-    picks = [h(1, "-0.9", 1), h(2, "-0.2", 5), h(3, "1.6", 5), h(4, "0.4", 4)]
+
+def test_coldest_skips_the_grace_period_and_trades_near_target() -> None:
+    """The study's rule, unchanged by SB-1938: grace and near-target only."""
+    picks = [_h(1, "-0.9", 1), _h(2, "-0.2", 5), _h(3, "1.6", 5), _h(4, "0.4", 4)]
     # 1 is coldest but still inside its grace; 3 is within 0.5R of a 2R target.
-    pick = coldest(picks, grace_bars=3, target_r=Decimal(2))
+    study = RotationRule(target_r=Decimal(2), grace_bars=3)
+    pick = coldest(picks, study)
     assert pick is not None and pick.position_id == 2
-    assert coldest([h(1, "-0.9", 1)], grace_bars=3, target_r=Decimal(2)) is None
+    assert coldest([_h(1, "-0.9", 1)], study) is None
+    # The fields the backtest rule reads do not move the study's pick.
+    flagged = [_h(2, "-0.2", 5, at_high=True, opened_this_session=True, entry_score=0.9)]
+    picked = coldest(flagged, study)
+    assert picked is not None and picked.position_id == 2
+
+
+# The backtest rule (SB-1938) with the defaults it ships with.
+RULE = RotationRule(
+    target_r=Decimal(2),
+    max_r=Decimal("0.25"),
+    margin=0.30,
+    exempt_at_high=True,
+    exempt_same_session=True,
+)
+
+
+def test_the_rule_needs_flat_or_slipping_off_its_high_and_not_bought_today() -> None:
+    assert coldest([_h(1, "0.3", entry_score=0.5)], RULE, 0.9) is None  # above max R
+    assert coldest([_h(1, "0.1", entry_score=0.5, at_high=True)], RULE, 0.9) is None
+    assert coldest([_h(1, "0.1", entry_score=0.5, opened_this_session=True)], RULE, 0.9) is None
+    # No grace: one session held is enough, and a loser qualifies.
+    loser = coldest([_h(1, "-0.8", 1, entry_score=0.5)], RULE, 0.9)
+    assert loser is not None and loser.position_id == 1
+
+
+def test_the_rule_needs_the_candidate_to_outscore_the_entry() -> None:
+    assert coldest([_h(1, "0", entry_score=0.7)], RULE, 0.9) is None  # 0.2 < 0.3
+    # Exactly the margin passes, whatever float subtraction makes of it.
+    exact = coldest([_h(1, "0", entry_score=0.4)], RULE, 0.7)
+    assert exact is not None
+    # No entry score recorded, or no candidate score: fails closed.
+    assert coldest([_h(1, "0")], RULE, 0.9) is None
+    assert coldest([_h(1, "0", entry_score=0.1)], RULE) is None
+
+
+def test_the_rule_boundaries_max_r_inclusive_margin_just_short() -> None:
+    # R exactly at max_r is "flat or slipping"; a hair above is not.
+    assert coldest([_h(1, "0.25", entry_score=0.5)], RULE, 0.9) is not None
+    assert coldest([_h(1, "0.2500001", entry_score=0.5)], RULE, 0.9) is None
+    # A hair short of the margin is short, not rounded up to it.
+    assert coldest([_h(1, "0", entry_score=0.6000001)], RULE, 0.9) is None
+    # A candidate scoring BELOW the holding's entry is never a swap.
+    assert coldest([_h(1, "-0.5", entry_score=0.9)], RULE, 0.5) is None
+
+
+def test_the_rule_picks_the_coldest_of_the_eligible() -> None:
+    picks = [
+        _h(1, "-0.9", entry_score=0.5, at_high=False, opened_this_session=True),
+        _h(2, "-0.4", entry_score=0.5),
+        _h(3, "-0.1", entry_score=0.5),
+    ]
+    pick = coldest(picks, RULE, 0.9)
+    assert pick is not None and pick.position_id == 2
 
 
 def _book(cand: list[float], cold: list[float], warm: list[float]):

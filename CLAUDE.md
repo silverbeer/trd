@@ -396,7 +396,7 @@ trd engine config set -p KEY=V [-p ...] --reason TEXT [--json]
                                       # activation, max_sessions, rsi_exit, indicator grace)
                                       # reach trades already on at the next scan; stop_atr_mult/
                                       # target_r reach NEW entries only (stored at entry).
-                                      # Backtest-only knobs (rotate_min_score, max_per_symbol)
+                                      # Backtest-only knobs (rotate_*, max_per_symbol)
                                       # refused. --reason required; each change appended to
                                       # TRD_HOME/engine-config-changes.jsonl. Measure first with
                                       # what-if. MEASURED 2026-11-27, swing (181 real entries):
@@ -737,12 +737,30 @@ trd engine rotation [--cost 0.1] [--start ISO] [--end ISO] [-n 10] [--json]
                                       # MEASURED 2026-11-04, swing (10 slots), 50 swaps:
                                       # +2.9% ±2.6, median +0.6%, 28/50 won, both halves + —
                                       # NOT significant. 'coldest' is shared with the rotation
-                                      # rule (SB-1539) so the study and the rule pick alike
+                                      # rule (SB-1539) so the study and the rule pick alike —
+                                      # the study keeps grace + near-target only
                                       # -p rotate_min_score=S (backtest/sweep ONLY, SB-1539; 0 =
                                       # off): with the book full, a signal scoring >= S sells
                                       # the coldest eligible holding at the bar's close (rule
                                       # 'rotate'), once a session; 'rotations' in the result.
                                       # The live scan does NOT read it; what-if refuses it.
+                                      # ELIGIBLE (SB-1938), all of: not opened this session; not
+                                      # at its high-water mark (still growing); R <= rotate_max_r
+                                      # (0.25; losers qualify); not within 0.5R of target; the
+                                      # candidate's score beats the holding's ENTRY score by
+                                      # rotate_margin (0.30); >= rotate_after_minutes (60) past
+                                      # 09:30 (intraday only); market green = SPY above its
+                                      # rotate_regime_sma-day (100; 0 = no SPY check) and VIX
+                                      # not above regime_vix_max when set (its own half: kept
+                                      # at sma 0 and under --no-regime) — FAIL CLOSED: a
+                                      # missing/short series = no swap ('skipped' says so).
+                                      # Sells only for the top candidate, and only if it can
+                                      # then be bought (sized, another name, payable under
+                                      # T+1 with the sale pending); the slot is its alone.
+                                      # All rotate_* are backtest-only; a stored config
+                                      # missing them reads DEFAULT_EXIT_PARAMS. The figures
+                                      # below used the SB-1539 rule (indicator grace, no
+                                      # regime/margin/max_r/high)
                                       # MEASURED 2026-11-04: swing (10 slots, 10y, 3,742
                                       # trades) every threshold 0.01-0.7 slightly WORSE (Δ
                                       # -0.004..-0.009R, |t|<0.5, return 388% -> 348-368%);

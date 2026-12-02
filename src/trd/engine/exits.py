@@ -67,6 +67,18 @@ DEFAULT_EXIT_PARAMS: dict[str, float] = {
     # slot, at most once a session. 0 = off. BACKTEST ONLY until a sweep shows it
     # pays: the live scan does not read it, so a live engine is unaffected.
     "rotate_min_score": 0.0,
+    # Which holding a rotation may sell (SB-1938), read only with it on. Never
+    # one opened this session, nor one whose mark is at its high-water mark.
+    # No swap in the first N minutes of the session (intraday only; 0 = off).
+    "rotate_after_minutes": 60.0,
+    # Flat or slipping: the holding's R now is at most this. Losers qualify.
+    "rotate_max_r": 0.25,
+    # Market green: SPY above its N-day SMA (and VIX not above regime_vix_max
+    # when that is set). Missing or short bars = not green. 0 = no SPY check;
+    # the VIX ceiling still applies.
+    "rotate_regime_sma": 100.0,
+    # The candidate's score must beat the holding's own entry score by this.
+    "rotate_margin": 0.30,
     # Pyramiding (SB-1655): positions one name may hold at once. 1 = the live
     # rule (one position per symbol). Above it a fresh signal on a held name
     # competes for a free slot like any other, one new entry per name per bar.

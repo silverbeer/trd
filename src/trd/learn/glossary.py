@@ -1522,7 +1522,17 @@ _ENTRIES: list[GlossaryEntry] = [
             "inside the horizon). Edge = candidate % - keep % - round-trip cost, in "
             "percent of the slot, because one R of each leg is a different sum of money.\n\n"
             "Read the median beside the mean: one volatile name can carry the average. "
-            "Under 20 swaps the result is a hypothesis."
+            "Under 20 swaps the result is a hypothesis.\n\n"
+            "The backtest rule (-p rotate_min_score=S, backtest only) is stricter than "
+            "the study. A holding may be sold only when it was not bought this session, "
+            "is not at its high-water mark (still growing), is flat or slipping (R at "
+            "most rotate_max_r, losers included), and the new signal outscores the "
+            "signal that bought it by rotate_margin. Never in the first "
+            "rotate_after_minutes of the session, and only on a green market: SPY above "
+            "its rotate_regime_sma-day average (0 skips this half) and VIX not above "
+            "regime_vix_max when that is set, even with the entry regime filter off. "
+            "Missing SPY or VIX data means no swap, never a guess. The sale happens only "
+            "if the new signal can then be bought, and the freed slot is its alone."
         ),
         formula=(
             "edge = (exit_c / close_c - 1) - (exit_h / close_h - 1) - cost\n"

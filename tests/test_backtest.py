@@ -7,16 +7,17 @@ day-mode refusal — and above all lookahead, the failure mode that looks like
 success.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from datetime import time as dtime
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 import duckdb
 import pytest
 
-from trd.engine import DEFAULT_EXIT_PARAMS
+from trd.engine import DEFAULT_EXIT_PARAMS, regime
 from trd.errors import TrdError
 from trd.models import Bar, DailyBar, StrategyStat
 from trd.repos import InstrumentRepo, PriceRepo
@@ -503,6 +504,38 @@ def test_service_runs_from_a_configured_engine(conn: duckdb.DuckDBPyConnection):
     assert result.trades[0].rule == "target"
 
 
+def test_service_loads_spy_for_rotation_and_says_when_it_cannot(
+    conn: duckdb.DuckDBPyConnection,
+):
+    """Rotation's market check fails closed rather than refusing the run, so a
+    missing SPY has to be said out loud — otherwise 'never rotates' reads as a
+    measurement (SB-1938)."""
+    provider = FakeProvider()
+    provider.add_symbol("AAPL", price="101.00")
+    EngineService(conn, provider).init(symbols=["AAPL"], strategies=["breakout"])
+    instrument = InstrumentRepo(conn).get_by_symbol("AAPL")
+    assert instrument is not None
+    PriceRepo(conn).upsert_daily(instrument.id, breakout_series())
+
+    service = BacktestService(conn)
+    missing = service.run(params_override={"rotate_min_score": 0.5})
+    assert any(line.startswith("rotation: no SPY bars") for line in missing.skipped)
+    unchecked = service.run(params_override={"rotate_min_score": 0.5, "rotate_regime_sma": 0})
+    assert not any(line.startswith("rotation:") for line in unchecked.skipped)
+    off = service.run()
+    assert not any(line.startswith("rotation:") for line in off.skipped)
+
+    provider.add_symbol("SPY", price="400.00")
+    spy = InstrumentRepo(conn).get_by_symbol("SPY")
+    if spy is None:
+        EngineService(conn, provider).ensure_regime_instruments()
+        spy = InstrumentRepo(conn).get_by_symbol("SPY")
+    assert spy is not None
+    PriceRepo(conn).upsert_daily(spy.id, breakout_series())
+    found = service.run(params_override={"rotate_min_score": 0.5})
+    assert not any(line.startswith("rotation:") for line in found.skipped)
+
+
 def test_service_refuses_without_an_engine(conn: duckdb.DuckDBPyConnection):
     with pytest.raises(TrdError, match="engine init"):
         BacktestService(conn).run()
@@ -795,11 +828,13 @@ def test_the_cli_young_slice_finds_the_listing_and_overrides_rules(cli_env: Fake
 
 
 class _Scripted:
-    """Fires wherever a bar carries the marker volume. Lets a test say exactly
-    which day each name signals, which no real rule can be made to do."""
+    """Fires wherever a bar carries a marker volume. Lets a test say exactly
+    which day each name signals, which no real rule can be made to do. The
+    marker sets the score: 7 is a strong signal, 8 a middling one."""
 
     key = "scripted"
     MARK = 7
+    SCORES: ClassVar[dict[int, float]] = {7: 0.9, 8: 0.5}
 
     def warmup_bars(self, timeframe: str = DAILY) -> int:
         return 15
@@ -810,25 +845,63 @@ class _Scripted:
     def evaluate(self, ctx):
         from trd.engine.base import StrategySignal
 
-        if ctx.bars[-1].volume == self.MARK:
-            return StrategySignal(strategy="scripted", score=0.9, reason="scripted")
+        score = self.SCORES.get(ctx.bars[-1].volume or 0)
+        if score is not None:
+            return StrategySignal(strategy="scripted", score=score, reason="scripted")
         return None
 
 
-def _rotation_book() -> dict[str, list[DailyBar]]:
+# COLD after its entry: choppy up to a high on day 21, then slipping back. On
+# day 22 it is green by +0.4 (0.1R with a 2 x ATR stop), off its high. Choppy
+# so RSI never runs hot enough for the blow-off exit to take it first.
+_COLD_SLIPPING = [99.8, 100.1, 99.9, 100.3, 100.1, 100.6, 100.4] + [100.4] * 7
+# The SB-1539 fixture: a new high every day, so it is still growing on day 22.
+_COLD_GROWING = [100.0 + 0.1 * k for k in range(1, 15)]
+
+
+def _rotation_book(
+    tail: list[float] = _COLD_SLIPPING, cold_signal: int = 15
+) -> dict[str, list[DailyBar]]:
     start = date(2024, 1, 1)
-    # COLD: flat, signals on day 15, then creeps up — above its own average,
-    # a little green, nowhere near its target: the coldest thing on the book.
+    # COLD: flat, signals on `cold_signal` at a middling 0.5, then `tail`.
     cold = [
-        bar(start + timedelta(days=i), c, c + 1, c - 1, c, 7 if i == 15 else 1_000)
-        for i, c in enumerate([100.0] * 16 + [100.0 + 0.1 * k for k in range(1, 15)])
+        bar(start + timedelta(days=i), c, c + 1, c - 1, c, 8 if i == cold_signal else 1_000)
+        for i, c in enumerate([100.0] * (cold_signal + 1) + tail)
     ]
-    # HOT: flat at 50, signals on day 22 — the book (one slot) is full then.
+    # HOT: flat at 50, signals on day 22 at 0.9 — the book (one slot) is full then.
     hot = [
         bar(start + timedelta(days=i), 50.0, 51.0, 49.0, 50.0, 7 if i == 22 else 1_000)
         for i in range(30)
     ]
     return {"COLD": cold, "HOT": hot}
+
+
+def _spy(rising: bool = True, n: int = 150, last: date = date(2024, 1, 30)) -> list[DailyBar]:
+    """SPY ending on `last`: a steady climb sits above its 100-day, a slide below."""
+    step = 1.0 if rising else -1.0
+    return [
+        bar(last - timedelta(days=n - 1 - i), c, c, c, c)
+        for i, c in enumerate(400.0 + step * k for k in range(n))
+    ]
+
+
+def _rotate(
+    book: Mapping[str, Sequence[Bar]] | None = None,
+    spy: list[DailyBar] | None = None,
+    timeframe: str = DAILY,
+    **params: float,
+) -> BacktestResult:
+    exit_params = {**DEFAULT_EXIT_PARAMS, "rotate_min_score": 0.5, **params}
+    extra: dict[str, Any] = {"timeframe": timeframe}
+    if spy is not None:
+        extra["regime_bars"] = {"SPY": spy}
+    return run(
+        book if book is not None else _rotation_book(),
+        strategies=["scripted"],
+        max_positions=1,
+        exit_params=exit_params,
+        **extra,
+    )
 
 
 def test_rotation_swaps_the_coldest_holding_for_a_strong_blocked_signal(monkeypatch):
@@ -841,33 +914,420 @@ def test_rotation_swaps_the_coldest_holding_for_a_strong_blocked_signal(monkeypa
     assert [(t.symbol, t.rule) for t in off.trades] == [("COLD", "time")]
     assert off.open_at_end == 0
 
-    params = dict(DEFAULT_EXIT_PARAMS, rotate_min_score=0.5)
-    on = run(_rotation_book(), strategies=["scripted"], max_positions=1, exit_params=params)
+    on = _rotate(spy=_spy())
     assert on.rotations == 1
     (swap,) = on.trades
     assert swap.symbol == "COLD" and swap.rule == "rotate"
     assert swap.exit_at.date() == date(2024, 1, 23)  # day 22, the HOT signal's bar
-    assert swap.exit_price == Decimal("100.7")
+    assert swap.exit_price == Decimal("100.4")
     assert "for HOT" in swap.exit_reason
     assert on.open_at_end == 1
 
 
-def test_rotation_waits_for_the_score_and_the_grace_period(monkeypatch):
+def test_rotation_waits_for_the_score(monkeypatch):
     from trd.engine import REGISTRY
 
     monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
     # The signal scores 0.9: a 0.95 bar is never met.
-    high = dict(DEFAULT_EXIT_PARAMS, rotate_min_score=0.95)
-    assert (
-        run(_rotation_book(), strategies=["scripted"], max_positions=1, exit_params=high).rotations
-        == 0
+    assert _rotate(spy=_spy(), rotate_min_score=0.95).rotations == 0
+
+
+def test_rotation_never_sells_a_holding_still_making_new_highs(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    assert _rotate(_rotation_book(_COLD_GROWING), spy=_spy()).rotations == 0
+
+
+def test_rotation_leaves_a_holding_above_max_r(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    # COLD is green on day 22: a cap at 0.05R keeps it.
+    assert _rotate(spy=_spy(), rotate_max_r=0.05).rotations == 0
+
+
+def test_rotation_sells_a_losing_holding_inside_the_indicator_grace(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    # Bought on day 20, two sessions old and red on day 22. The old rule waited
+    # out the indicator exit's grace; this one only asks it was not bought today.
+    tail = [99.5, 99.2] + [99.2] * 7
+    (swap,) = _rotate(_rotation_book(tail, cold_signal=20), spy=_spy()).trades
+    assert swap.rule == "rotate" and swap.exit_price == Decimal("99.2")
+
+
+def test_rotation_needs_the_candidate_to_beat_the_holdings_entry_score(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    # 0.9 against COLD's 0.5 entry: a 0.4 margin. Asking 0.5 keeps COLD.
+    assert _rotate(spy=_spy(), rotate_margin=0.5).rotations == 0
+    assert _rotate(spy=_spy(), rotate_margin=0.4).rotations == 1
+
+
+def test_rotation_needs_a_green_market_and_fails_closed(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    assert _rotate(spy=_spy(rising=False)).rotations == 0
+    assert _rotate().rotations == 0  # no SPY bars at all
+    assert _rotate(spy=_spy(n=50)).rotations == 0  # too short for a 100-day
+    # Switched off, the market is not consulted.
+    assert _rotate(rotate_regime_sma=0).rotations == 1
+
+
+def _intraday_rotation_book(cold_signal: int, hot_signal: int) -> dict[str, list[Bar]]:
+    """Two 5-minute sessions (156 bars; the second opens at bar 78). COLD
+    signals at `cold_signal` at a middling score, climbs 0.5 over five bars and
+    slips back 0.2; HOT signals at `hot_signal`, strongly."""
+    from tests.test_engine import make_intraday_bars
+
+    n = 156
+    cold = [100.0] * (cold_signal + 1)
+    cold += [100.1, 100.2, 100.3, 100.4, 100.5]
+    cold += [100.3] * (n - len(cold))
+    cold_vol = [8 if i == cold_signal else 1_000 for i in range(n)]
+    hot_vol = [7 if i == hot_signal else 1_000 for i in range(n)]
+    return {
+        "COLD": list(make_intraday_bars(cold, volumes=cold_vol)),
+        "HOT": list(make_intraday_bars([50.0] * n, volumes=hot_vol)),
+    }
+
+
+SECOND_SESSION = 78  # 09:30 on the second session; +6 = 10:00, +12 = 10:30
+
+
+def test_rotation_waits_rotate_after_minutes_into_the_session(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    spy = _spy(last=date(2024, 9, 12))
+    at_ten = _intraday_rotation_book(20, SECOND_SESSION + 6)
+    assert _rotate(at_ten, spy=spy, timeframe="5m").rotations == 0
+    assert _rotate(at_ten, spy=spy, timeframe="5m", rotate_after_minutes=0).rotations == 1
+    at_half_past = _intraday_rotation_book(20, SECOND_SESSION + 12)
+    assert _rotate(at_half_past, spy=spy, timeframe="5m").rotations == 1
+
+
+def test_rotation_never_sells_a_position_opened_this_session(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    spy = _spy(last=date(2024, 9, 12))
+    today = _intraday_rotation_book(SECOND_SESSION + 1, SECOND_SESSION + 18)
+    assert _rotate(today, spy=spy, timeframe="5m").rotations == 0
+    yesterday = _intraday_rotation_book(SECOND_SESSION - 30, SECOND_SESSION + 18)
+    assert _rotate(yesterday, spy=spy, timeframe="5m").rotations == 1
+
+
+def _spy_turning(on: date, up: bool, n: int = 150) -> list[DailyBar]:
+    """SPY that sits one side of its 100-day through the session before `on`
+    and jumps to the other side ON `on`: which side the rotation sees says
+    whether it read that day's bar."""
+    base = _spy(rising=not up, n=n, last=on - timedelta(days=1))
+    return [*base, bar(on, 0, 0, 0, 1_000.0 if up else 1.0)]
+
+
+def test_rotation_market_check_daily_reads_the_close_it_decides_at(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    swap_day = date(2024, 1, 23)  # day 22, HOT's signal bar
+    # A daily walk decides at the close, so the swap day's own SPY bar counts.
+    assert _rotate(spy=_spy_turning(swap_day, up=True)).rotations == 1
+    assert _rotate(spy=_spy_turning(swap_day, up=False)).rotations == 0
+    # A bar dated after the swap day is never read.
+    assert _rotate(spy=_spy_turning(swap_day + timedelta(days=1), up=True)).rotations == 0
+
+
+def test_rotation_market_check_intraday_never_reads_todays_daily_bar(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    book = _intraday_rotation_book(20, SECOND_SESSION + 12)  # swap at 10:30 on 09-13
+    today, yesterday = date(2024, 9, 13), date(2024, 9, 12)
+    # Today's daily bar is not written at 10:30: a jump in it must not count,
+    # either way. Only settled sessions decide.
+    assert _rotate(book, spy=_spy_turning(today, up=True), timeframe="5m").rotations == 0
+    assert _rotate(book, spy=_spy_turning(today, up=False), timeframe="5m").rotations == 1
+    # The same jump one session earlier is settled, and does count.
+    assert _rotate(book, spy=_spy_turning(yesterday, up=True), timeframe="5m").rotations == 1
+
+
+def _vix(level: float, last: date = date(2024, 1, 30), n: int = 60) -> list[DailyBar]:
+    return [bar(last - timedelta(days=n - 1 - i), level, level, level, level) for i in range(n)]
+
+
+def _rotate_vix(vix: list[DailyBar] | None, **params: float) -> BacktestResult:
+    regime_bars: dict[str, list[DailyBar]] = {"SPY": _spy()}
+    if vix is not None:
+        regime_bars["^VIX"] = vix
+    return run(
+        _rotation_book(),
+        strategies=["scripted"],
+        max_positions=1,
+        exit_params={
+            **DEFAULT_EXIT_PARAMS,
+            "rotate_min_score": 0.5,
+            "regime_vix_max": 30.0,
+            **params,
+        },
+        regime_bars=regime_bars,
     )
-    # COLD has held 7 sessions on day 22; a 10-session grace protects it.
-    grace = dict(DEFAULT_EXIT_PARAMS, rotate_min_score=0.5, indicator_grace_sessions=10)
-    assert (
-        run(_rotation_book(), strategies=["scripted"], max_positions=1, exit_params=grace).rotations
-        == 0
-    )
+
+
+def test_rotation_with_a_vix_ceiling_fails_closed_on_missing_vix(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    # The entry gate steps aside on missing VIX (COLD is still bought); the
+    # rotation licence does not.
+    missing = _rotate_vix(None)
+    assert missing.rotations == 0 and [t.symbol for t in missing.trades] == ["COLD"]
+    assert _rotate_vix(_vix(15.0)).rotations == 1
+    # rotate_regime_sma=0 drops only the SPY half: the VIX ceiling still
+    # binds, and still fails closed (SB-1938 review).
+    assert _rotate_vix(None, rotate_regime_sma=0).rotations == 0
+    assert _rotate_vix(_vix(15.0), rotate_regime_sma=0).rotations == 1
+    assert _rotate_vix(_vix(42.0), rotate_regime_sma=0).rotations == 0
+    # No ceiling and no trend period: nothing to consult.
+    assert _rotate_vix(None, rotate_regime_sma=0, regime_vix_max=0).rotations == 1
+
+
+def test_rotation_vix_ceiling_survives_no_regime_via_rotate_vix_max(monkeypatch):
+    """--no-regime zeroes regime_vix_max for the entry gate; simulate is handed
+    the ceiling separately so the rotation rule does not change with it."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+
+    def go(vix: list[DailyBar]) -> BacktestResult:
+        return run(
+            _rotation_book(),
+            strategies=["scripted"],
+            max_positions=1,
+            exit_params={**DEFAULT_EXIT_PARAMS, "rotate_min_score": 0.5, "regime_vix_max": 0.0},
+            regime_bars={"SPY": _spy(), "^VIX": vix},
+            rotate_vix_max=30.0,
+        )
+
+    assert go(_vix(42.0)).rotations == 0
+    assert go(_vix(15.0)).rotations == 1
+
+
+def _rotation_home(
+    conn: duckdb.DuckDBPyConnection, exit_params: dict[str, float], vix: float | None = None
+) -> None:
+    """An engine on the rotation book, SPY rising, its config's exit_params
+    stored exactly as given — as an older home's would be, never merged with
+    the keys added since."""
+    provider = FakeProvider()
+    for symbol in ("COLD", "HOT", "SPY", "^VIX"):
+        provider.add_symbol(symbol, price="100.00")
+    engine = EngineService(conn, provider)
+    engine.init(symbols=["COLD", "HOT"], strategies=["scripted"], max_positions=1)
+    engine.ensure_regime_instruments()
+    series: dict[str, list[DailyBar]] = {**_rotation_book(), "SPY": _spy()}
+    if vix is not None:
+        series["^VIX"] = _vix(vix)
+    for symbol, bars in series.items():
+        instrument = InstrumentRepo(conn).get_by_symbol(symbol)
+        assert instrument is not None
+        PriceRepo(conn).upsert_daily(instrument.id, bars)
+    conn.execute("UPDATE engine_config SET exit_params = ?", [json.dumps(exit_params)])
+
+
+def test_service_rotation_reads_defaults_a_stored_config_lacks(
+    conn: duckdb.DuckDBPyConnection, monkeypatch
+):
+    """A home created before the rotate_* keys stores none of them. The service
+    and simulate must resolve them the same way, or the service skips loading
+    SPY while simulate demands a 100-day trend from it, and nothing rotates."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    old = {k: v for k, v in DEFAULT_EXIT_PARAMS.items() if not k.startswith("rotate_")}
+    _rotation_home(conn, old)
+    result = BacktestService(conn).run(params_override={"rotate_min_score": 0.5})
+    assert not any(line.startswith("rotation:") for line in result.skipped)
+    assert result.rotations == 1
+
+
+def test_service_no_regime_keeps_the_rotation_vix_ceiling(
+    conn: duckdb.DuckDBPyConnection, monkeypatch
+):
+    """--no-regime switches the ENTRY gate off. The rotation's VIX ceiling is
+    its own rule, so VIX is still loaded for it and still read."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    _rotation_home(conn, {**DEFAULT_EXIT_PARAMS, "regime_vix_max": 30.0}, vix=42.0)
+    service = BacktestService(conn)
+    spiked = service.run(regime_filter=False, params_override={"rotate_min_score": 0.5})
+    assert spiked.rotations == 0
+    assert [t.symbol for t in spiked.trades] == ["COLD"]  # the entry gate stayed off
+
+    calm = {**DEFAULT_EXIT_PARAMS, "regime_vix_max": 30.0}
+    conn.execute("UPDATE engine_config SET exit_params = ?", [json.dumps(calm)])
+    vix = InstrumentRepo(conn).get_by_symbol("^VIX")
+    assert vix is not None
+    PriceRepo(conn).upsert_daily(vix.id, _vix(15.0))
+    calmed = service.run(regime_filter=False, params_override={"rotate_min_score": 0.5})
+    assert calmed.rotations == 1
+
+
+def test_rotation_only_sells_for_a_candidate_that_can_be_bought(monkeypatch):
+    """The sale is justified by the strongest candidate. When that one cannot
+    be sized (no ATR: a zero-range series), nothing is sold, and a weaker
+    signal on the same bar does not get a slot through the back door."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    book = _rotation_book()
+    start = date(2024, 1, 1)
+    # HOT: zero-range bars, so ATR is 0 and plan_entry refuses it.
+    book["HOT"] = [
+        bar(start + timedelta(days=i), 50.0, 50.0, 50.0, 50.0, 7 if i == 22 else 1_000)
+        for i in range(30)
+    ]
+    # WARM: an ordinary middling signal on the same bar.
+    book["WARM"] = [
+        bar(start + timedelta(days=i), 20.0, 21.0, 19.0, 20.0, 8 if i == 22 else 1_000)
+        for i in range(30)
+    ]
+    result = _rotate(book, spy=_spy())
+    assert result.rotations == 0
+    assert [(t.symbol, t.rule) for t in result.trades] == [("COLD", "time")]
+    assert result.open_at_end == 0
+
+
+def test_rotation_never_sells_the_name_it_would_buy(monkeypatch):
+    """With pyramiding on, the strongest candidate can be the coldest holding's
+    own name. Selling it would put it in just_closed and leave the slot empty."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    book = _rotation_book()
+    del book["HOT"]
+    cold = book["COLD"]
+    cold[22] = cold[22].model_copy(update={"volume": 7})
+    result = _rotate(book, spy=_spy(), max_per_symbol=2)
+    assert result.rotations == 0
+    assert all(t.rule != "rotate" for t in result.trades)
+
+
+def test_rotation_with_settlement_needs_the_replacement_to_be_payable(monkeypatch):
+    """T+1: the rotated sale's proceeds are pending. Without a bridge to front
+    them the replacement could not be bought, so nothing is sold; with one, the
+    swap happens and the slot is refilled at once."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+
+    def go(bridge: Decimal) -> BacktestResult:
+        return run(
+            _rotation_book(),
+            strategies=["scripted"],
+            max_positions=1,
+            exit_params={**DEFAULT_EXIT_PARAMS, "rotate_min_score": 0.5},
+            regime_bars={"SPY": _spy()},
+            capital=Decimal("1000"),
+            settlement=True,
+            bridge=bridge,
+        )
+
+    blocked = go(Decimal(0))
+    assert blocked.rotations == 0
+    assert blocked.cash_blocked == 0
+    assert [(t.symbol, t.rule) for t in blocked.trades] == [("COLD", "time")]
+
+    bridged = go(Decimal("2000"))
+    assert bridged.rotations == 1
+    assert bridged.cash_blocked == 0
+    assert [(t.symbol, t.rule) for t in bridged.trades] == [("COLD", "rotate")]
+    assert bridged.open_at_end == 1  # HOT, bought with the bridged proceeds
+
+
+def test_rotation_market_check_runs_once_a_session(monkeypatch):
+    """Intraday, a full book weighs a rotation on every bar; the SPY/VIX read
+    is per session, so it is computed once a session, not once a bar."""
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    calls: list[int] = []
+    real = regime.is_green
+
+    def counting(*args: Any, **kwargs: Any) -> bool:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(regime, "is_green", counting)
+    book = _intraday_rotation_book(20, SECOND_SESSION + 12)
+    # HOT signals on ten bars of the second session; a falling SPY keeps the
+    # market red, so every one of them weighs a swap and none happens.
+    from tests.test_engine import make_intraday_bars
+
+    burst = range(SECOND_SESSION + 1, SECOND_SESSION + 11)
+    vols = [7 if i in burst else 1_000 for i in range(156)]
+    book["HOT"] = list(make_intraday_bars([50.0] * 156, volumes=vols))
+    spy = _spy(rising=False, last=date(2024, 9, 12))
+    result = _rotate(book, spy=spy, timeframe="5m", rotate_after_minutes=0)
+    assert result.rotations == 0
+    assert len(calls) == 1
+
+
+def _two_cold_intraday_book(hot_signals: tuple[int, int]) -> dict[str, list[Bar]]:
+    """Three 5-minute sessions. COLD1 and COLD2 are bought in the first, at a
+    middling score, and slip off their highs; HOT1 and HOT2 signal strongly at
+    `hot_signals`."""
+    from tests.test_engine import make_intraday_bars
+
+    n = 234
+
+    def cold(signal: int) -> list[Bar]:
+        closes = [100.0] * (signal + 1) + [100.1, 100.2, 100.3, 100.4, 100.5]
+        closes += [100.3] * (n - len(closes))
+        vols = [8 if i == signal else 1_000 for i in range(n)]
+        return list(make_intraday_bars(closes, volumes=vols))
+
+    def hot(signal: int) -> list[Bar]:
+        vols = [7 if i == signal else 1_000 for i in range(n)]
+        return list(make_intraday_bars([50.0] * n, volumes=vols))
+
+    return {
+        "COLD1": cold(20),
+        "COLD2": cold(25),
+        "HOT1": hot(hot_signals[0]),
+        "HOT2": hot(hot_signals[1]),
+    }
+
+
+def test_rotation_happens_at_most_once_a_session(monkeypatch):
+    from trd.engine import REGISTRY
+
+    monkeypatch.setitem(REGISTRY, "scripted", _Scripted())
+    spy = _spy(last=date(2024, 9, 13))
+
+    def rotate(book: dict[str, list[Bar]]) -> BacktestResult:
+        return run(
+            book,
+            strategies=["scripted"],
+            max_positions=2,
+            exit_params={**DEFAULT_EXIT_PARAMS, "rotate_min_score": 0.5},
+            regime_bars={"SPY": spy},
+            timeframe="5m",
+        )
+
+    # Both strong signals in the second session: COLD2 is still eligible for
+    # HOT2, but the session has had its swap.
+    same = rotate(_two_cold_intraday_book((SECOND_SESSION + 12, SECOND_SESSION + 18)))
+    assert same.rotations == 1
+    # HOT2 a session later swaps too — it was the bound, not eligibility.
+    later = rotate(_two_cold_intraday_book((SECOND_SESSION + 12, 2 * SECOND_SESSION + 18)))
+    assert later.rotations == 2
+    assert sorted(t.symbol for t in later.trades if t.rule == "rotate") == ["COLD1", "COLD2"]
 
 
 # ------------------------------------------------------------ pyramiding (SB-1655)

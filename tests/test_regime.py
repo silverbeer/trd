@@ -103,6 +103,55 @@ def test_too_few_bars_for_the_average_does_not_block() -> None:
     assert regime.blocks_entries({"regime_sma": 200.0}, trend_bars=_flat(10, 100.0)) is None
 
 
+# ------------------------------------------------- is_green (rotation, SB-1938)
+
+
+def test_green_needs_spy_above_its_average() -> None:
+    assert regime.is_green(50, trend_bars=_with_last(_flat(60, 100.0), 110.0)) is True
+    assert regime.is_green(50, trend_bars=_with_last(_flat(60, 100.0), 90.0)) is False
+    # On the average is not above it.
+    assert regime.is_green(50, trend_bars=_flat(60, 100.0)) is False
+
+
+def test_green_fails_closed_where_the_entry_gate_fails_open() -> None:
+    """blocks_entries steps aside on missing data; is_green withholds the licence."""
+    assert regime.is_green(50, trend_bars=None) is False
+    assert regime.is_green(50, trend_bars=[]) is False
+    assert regime.is_green(200, trend_bars=_with_last(_flat(60, 100.0), 110.0)) is False
+
+
+def test_green_with_a_vix_ceiling_needs_vix_under_it() -> None:
+    up = _with_last(_flat(60, 100.0), 110.0)
+    assert regime.is_green(50, 30.0, trend_bars=up, vix_bars=_flat(5, 15.0)) is True
+    spike = _with_last(_flat(5, 15.0), 42.0)
+    assert regime.is_green(50, 30.0, trend_bars=up, vix_bars=spike) is False
+    assert regime.is_green(50, 30.0, trend_bars=up, vix_bars=None) is False
+    # No ceiling set: VIX is not consulted.
+    assert regime.is_green(50, 0.0, trend_bars=up, vix_bars=None) is True
+
+
+def test_green_boundaries_vix_at_the_ceiling_and_exactly_enough_bars() -> None:
+    up = _with_last(_flat(60, 100.0), 110.0)
+    # VIX exactly at the ceiling is not above it.
+    assert regime.is_green(50, 30.0, trend_bars=up, vix_bars=_flat(5, 30.0)) is True
+    # An empty VIX series with a ceiling set is as unseen as None.
+    assert regime.is_green(50, 30.0, trend_bars=up, vix_bars=[]) is False
+    # Exactly sma_period bars is enough history; one fewer is not.
+    exact = _with_last(_flat(50, 100.0), 110.0)
+    assert regime.is_green(50, trend_bars=exact) is True
+    assert regime.is_green(50, trend_bars=exact[1:]) is False
+
+
+def test_green_sma_zero_drops_only_the_spy_check() -> None:
+    """The two halves are independent: no trend period means SPY is not read,
+    but a VIX ceiling still is — and still fails closed."""
+    assert regime.is_green(0, trend_bars=None) is True
+    assert regime.is_green(-1, trend_bars=None) is True
+    assert regime.is_green(0, 30.0, vix_bars=_flat(5, 15.0)) is True
+    assert regime.is_green(0, 30.0, vix_bars=_with_last(_flat(5, 15.0), 42.0)) is False
+    assert regime.is_green(0, 30.0, vix_bars=None) is False
+
+
 def test_slice_to_is_inclusive_and_ordered() -> None:
     bars = _flat(10, 100.0)
     cut = bars[4].date

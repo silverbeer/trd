@@ -60,6 +60,10 @@ ENTRY_PARAMS = frozenset(
         "regime_sma",
         "regime_vix_max",
         "rotate_min_score",
+        "rotate_after_minutes",
+        "rotate_max_r",
+        "rotate_regime_sma",
+        "rotate_margin",
         "max_per_symbol",
     }
 )
