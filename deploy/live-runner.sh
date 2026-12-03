@@ -21,6 +21,23 @@
 # Refuses to place when trade approvals are off: with nobody at the keyboard,
 # the phone approval is the only person in the loop.
 #
+# Every DATABASE WRITE (fills, acks, halts) runs in a one-off k3s pod through
+# deploy/trd-pod.sh (SB-1910): the live home is a share into the cluster VM, and
+# DuckDB's lock does not cross it, so a write from this Mac races the scan pods
+# and loses rows. Reads stay here on read-only connections. The broker calls
+# stay here too — the MCP session and its sign-in live on this machine. With the
+# cluster unreachable (a real pod round trip, not just kubectl) a pass that has
+# work stops before any broker call — an order placed when nothing can book it
+# is the one thing worse than none — and the private chat is told once, then
+# again when it is back. A halt that did not land is kept in the state dir and
+# retried first next pass; nothing is placed until it is recorded. An ack that
+# did not land is queued (acks-pending.tsv) and retried first; while any is
+# queued BUYS wait, but SELLS (stops, exits) are still placed once this pass's
+# own pod round trip worked and none of its writes failed. After 3 failed passes
+# an ack moves to acks-dead.tsv with one alert naming the command to run by hand.
+# Pod time per pass is capped (RH_POD_BUDGET_SECONDS): past it no new write is
+# issued, unrecorded acks are queued, and the pass ends.
+#
 # Nothing to do (empty outbox, no open intents) costs nothing: no session runs.
 # Every run, busy or idle, writes $TRD_LIVE_HOME/runner.json — the heartbeat
 # `trd engine watchdog` reads for a live engine.
@@ -51,7 +68,7 @@ if [[ "${1:-}" == install ]]; then
     uv venv -q --allow-existing --python 3.14 "$RUNNER_HOME/venv"
     TRD_GIT_SHA="$SHA" uv pip install -q --python "$RUNNER_HOME/venv/bin/python" --reinstall-package trd "$TMP"
     for f in live-runner.sh broker-lib.sh broker_stream.py broker-auth-probe.sh live-runner-settings.json \
-        alloc-report.sh; do
+        alloc-report.sh trd-pod.sh; do
         cp "$TMP/deploy/$f" "$RUNNER_HOME/bin/$f"
     done
     chmod +x "$RUNNER_HOME/bin/"*.sh
@@ -94,15 +111,23 @@ LOCK="$RH_STATE_DIR/live-runner.lock"
 # RH_FORCE=1 skips the window — for testing against a throwaway home only.
 [[ "${RH_FORCE:-0}" == 1 ]] || rh_window 0930 1615 || exit 0
 
+# A pass can run long (pod writes wait on the scan's lock), so age alone cannot
+# say a lock is abandoned: it is stale when its pid is gone, or past
+# LOCK_MAX_MINUTES whatever the pid says (a pass that long is stuck, and the pod
+# budget below keeps a healthy one far shorter).
+LOCK_MAX_MINUTES=90
 if ! mkdir "$LOCK" 2>/dev/null; then
-    # A pass that died holding the lock must not stop every later one.
-    if [[ -n "$(find "$LOCK" -maxdepth 0 -mmin +20 2>/dev/null)" ]]; then
-        rh_log "stale lock removed"
-        rm -rf "$LOCK" && mkdir "$LOCK" || exit 1
+    lock_pid=$(cat "$LOCK/pid" 2>/dev/null)
+    if [[ -n "$lock_pid" ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
+        rh_log "stale lock removed (pid $lock_pid is gone)"
+    elif [[ -n "$(find "$LOCK" -maxdepth 0 -mmin +"$LOCK_MAX_MINUTES" 2>/dev/null)" ]]; then
+        rh_log "stale lock removed (older than ${LOCK_MAX_MINUTES} min, pid ${lock_pid:-unknown})"
     else
         exit 0
     fi
+    rm -rf "$LOCK" && mkdir "$LOCK" || exit 1
 fi
+echo "$$" > "$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT
 mkdir -p "$WORK"
 
@@ -146,6 +171,36 @@ rh_load_env || fail error "no $RH_ENV_FILE"
 [[ -x "$TRD" ]] || fail error "no runner trd at $TRD — run: deploy/live-runner.sh install"
 export TRD_HOME="$TRD_LIVE_HOME"
 ACCT="$RH_ACCOUNT_NUMBER"
+# Where writes run: a pod cloned from the live scan CronJob, mounting THIS home
+# (named explicitly, so a throwaway TRD_LIVE_HOME under RH_FORCE stays one home
+# end to end; trd-pod.sh refuses a CronJob that mounts any other).
+TRD_POD="$HERE/trd-pod.sh"
+export TRD_POD_HOME="$TRD_LIVE_HOME"
+export TRD_POD_CRONJOB="${TRD_LIVE_CRONJOB:-trd-live-scan}"
+export KUBECTL="${KUBECTL:-$(command -v kubectl || echo "$HOME/.rd/bin/kubectl")}"
+export TRD_KUBE_CONTEXT="${TRD_KUBE_CONTEXT:-rancher-desktop}"
+# The alert routing this Mac used when trd ran here (live.env) goes with each
+# pod; the bot token stays in the cluster's Secret, never in a Job spec.
+export TRD_POD_PASS_ENV="TELEGRAM_CHAT_ID TRD_BOT_ALLOWED_USER_IDS TRD_LIVE_ALERT_CHAT_ID"
+[[ -x "$TRD_POD" ]] || fail error "no $TRD_POD — run: deploy/live-runner.sh install"
+# Sticky across passes: a halt the runner asked for that is not yet recorded
+# (nothing is placed until it lands), and broker answers (approval / order ids)
+# not yet acked — one line each, INTENT<TAB>FLAG<TAB>VALUE<TAB>FAILED_PASSES.
+# Rewritten only whole (temp + mv) and only under the pass lock.
+HALT_PENDING="$RH_STATE_DIR/halt-pending"
+ACKS_PENDING="$RH_STATE_DIR/acks-pending.tsv"
+ACKS_DEAD="$RH_STATE_DIR/acks-dead.tsv"
+ACKS_ALERTED="$RH_STATE_DIR/acks-pending.alerted"
+ACK_MAX_PASSES=3
+# A write failed in THIS pass: nothing more is placed, sells included.
+WRITE_FAILED=0
+# Total seconds of pod writes one pass may spend; past it no new write starts.
+# Kept in a file: every write runs inside $( ), a subshell, so a variable it
+# set would be gone by the next one.
+RH_POD_BUDGET_SECONDS="${RH_POD_BUDGET_SECONDS:-600}"
+POD_SPENT="$WORK/pod-seconds"
+echo 0 > "$POD_SPENT"
+pod_budget_hit() { (( $(cat "$POD_SPENT") >= RH_POD_BUDGET_SECONDS )); }
 
 # trd allows one writer; a scan holding the lock is not a failure, just a wait.
 # stdout is the --json document; stderr (warnings, a refused alert) goes to the
@@ -161,7 +216,178 @@ trd_retry() {
     printf '%s' "$out"; return 1
 }
 
+# The same, for a command that WRITES: it runs in a pod (deploy/trd-pod.sh),
+# where the lock is shared with the scan's. The pod already waits out a held
+# lock for two minutes, so fewer retries here. Exit 124 = the pod timed out and
+# its effect is unknown; every write below is idempotent, so the next pass
+# repeating it is safe.
+# Every write passes --json, so a busy database answers on stdout; the pod's
+# stderr is checked too, for anything that fails before the JSON layer.
+# Returns 99 without running once the pass's pod budget is spent.
+trd_write_retry() {
+    local out rc err="$WORK/pod.err" t0
+    for _ in 1 2 3; do
+        if pod_budget_hit; then
+            printf 'pod budget spent (%ss of %ss) — not run: %s' "$(cat "$POD_SPENT")" "$RH_POD_BUDGET_SECONDS" "$*"
+            return 99
+        fi
+        t0=$(date +%s)
+        out=$("$TRD_POD" "$@" 2>"$err"); rc=$?
+        echo $(( $(cat "$POD_SPENT") + $(date +%s) - t0 )) > "$POD_SPENT"
+        cat "$err" >> "$RH_LOG"
+        if [[ $rc == 0 ]]; then printf '%s' "$out"; return 0; fi
+        grep -q DatabaseBusy <<<"$out" || grep -q DatabaseBusy "$err" \
+            || { printf '%s' "$out"; return "$rc"; }
+        sleep 10
+    done
+    printf '%s' "$out"; return 1
+}
+
 py() { "$RH_PY" -c "$@"; }
+
+# note_cluster OK|FAIL DETAIL [RC] — alert when booking through pods stops
+# working, remind at most every RH_REPEAT_HOURS in the session, and say when it
+# is back. RC is trd-pod.sh's: 2 = it REFUSED (misconfigured: wrong CronJob or
+# home, a host write in progress), 3 = the cluster is unreachable.
+note_cluster() {
+    local status="$1" detail="$2" rc="${3:-}" state="$RH_STATE_DIR/cluster.state" prev=OK last=0 now what
+    [[ -r "$state" ]] && read -r prev last < "$state"
+    [[ -n "$prev" && -n "$last" ]] || { prev=OK; last=0; }
+    now=$(date +%s)
+    if [[ "$status" == FAIL ]]; then
+        case "$rc" in
+            2) what="trd-pod.sh REFUSED to run (misconfigured — not a cluster outage), so nothing can be booked. Read the detail: a CronJob mounting another home, a missing .k3s-owned, or a host write in progress on the Mac." ;;
+            3) what="the cluster is unreachable, so nothing can be booked. Check Rancher Desktop on the mini (kubectl --context $TRD_KUBE_CONTEXT -n trd get cronjob)." ;;
+            *) what="a pod round trip failed (rc ${rc:-?}), so nothing can be booked." ;;
+        esac
+        if [[ "$prev" != FAIL ]] || { rh_window 0930 1600 && (( now - last >= RH_REPEAT_HOURS * 3600 )); }; then
+            rh_alert "🔴 trd live runner: $what The runner places NO orders until it works.
+Detail: ${detail:0:300}" && last=$now
+        fi
+    elif [[ "$prev" == FAIL ]]; then
+        rh_alert "🟢 trd live runner: the cluster is reachable again — booking and placing resume."
+        last=0
+    fi
+    echo "$status $last" > "$state"
+}
+
+# halt_engine REASON — halt, and confirm trd recorded it. Unconfirmed, the
+# reason is kept in HALT_PENDING: every later pass retries it before anything
+# else and places nothing until it lands.
+halt_engine() {
+    local reason="$1" out
+    if out=$(trd_write_retry engine halt --reason "$reason" --json) \
+        && py 'import json,sys; sys.exit(0 if json.loads(sys.argv[1]).get("halted") is True else 1)' "$out" 2>/dev/null; then
+        rm -f "$HALT_PENDING"
+        rh_log "halt recorded: ${reason:0:200}"
+        return 0
+    fi
+    WRITE_FAILED=1
+    rh_log "HALT FAILED: ${out:0:200}"
+    if [[ ! -f "$HALT_PENDING" ]]; then
+        rh_alert "🚨 trd live runner: HALT FAILED — the engine is NOT halted in trd (${out:0:120}).
+Why it tried: ${reason:0:200}
+The runner places nothing until the halt is recorded. Decline anything unexpected in the broker app, then: TRD_HOME=$TRD_LIVE_HOME deploy/trd-pod.sh engine halt --reason 'by hand'"
+    fi
+    printf '%s\n' "$reason" > "$HALT_PENDING"
+    return 1
+}
+
+# ack_intent INTENT FLAG VALUE — record the broker's answer for one placed
+# order. Not recorded, it is queued in ACKS_PENDING and retried first next pass
+# (its intent stays 'pending', and a queued intent is never placed again).
+ack_intent() {
+    local intent="$1" flag="$2" value="$3"
+    ACK_OUT=$(trd_write_retry engine outbox ack "$intent" "$flag" "$value" --notify --json)
+}
+
+ack_by_hand() { printf "TRD_HOME=%s deploy/trd-pod.sh engine outbox ack %s %s '%s'" "$TRD_LIVE_HOME" "$1" "$2" "$3"; }
+
+# queue_acks FILE — append FILE's lines to ACKS_PENDING: the queue as it stands
+# plus the new lines, written to a temp file and moved into place, so nothing
+# already queued is lost however the pass ends.
+queue_acks() {
+    [[ -s "$1" ]] || return 0
+    local tmp="$ACKS_PENDING.tmp.$$"
+    { [[ -f "$ACKS_PENDING" ]] && cat "$ACKS_PENDING"; cat "$1"; } > "$tmp" && mv "$tmp" "$ACKS_PENDING"
+}
+
+# remind_acks — while anything stays queued, say so: on the first pass that
+# finds it, then at most every RH_REPEAT_HOURS. Quiet once the queue is empty.
+remind_acks() {
+    local now last=0
+    if [[ ! -s "$ACKS_PENDING" ]]; then
+        rm -f "$ACKS_ALERTED"
+        return 0
+    fi
+    now=$(date +%s)
+    [[ -r "$ACKS_ALERTED" ]] && read -r last < "$ACKS_ALERTED"
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    (( now - last >= RH_REPEAT_HOURS * 3600 )) || return 0
+    rh_alert "⚠ trd live runner: $(wc -l < "$ACKS_PENDING" | tr -d ' ') broker answer(s) still unrecorded in trd ($(cut -f1 "$ACKS_PENDING" | tr '\n' ' ')). New BUYS are paused until they land; sells are still placed. Each is retried every pass, up to $ACK_MAX_PASSES." \
+        && echo "$now" > "$ACKS_ALERTED"
+}
+
+# preflight — a real pod round trip, then whatever a previous pass left
+# unrecorded. Runs once, before any broker call.
+PREFLIGHT_DONE=0
+preflight() {
+    [[ "$PREFLIGHT_DONE" == 1 ]] && return 0
+    PREFLIGHT_DONE=1
+    local out rc=0
+    out=$(trd_write_retry engine status --json) || rc=$?
+    if [[ $rc != 0 ]] || ! py 'import json,sys; json.loads(sys.argv[1])' "$out" 2>/dev/null; then
+        note_cluster FAIL "${out:0:300}" "$rc"
+        if [[ $rc == 2 ]]; then
+            fail pod_refused "trd-pod.sh refused (misconfigured) — nothing placed or booked: ${out:0:160}"
+        fi
+        fail cluster_down "pod round trip failed (rc $rc) — nothing placed or booked: ${out:0:160}"
+    fi
+    note_cluster OK ""
+    if [[ -f "$HALT_PENDING" ]]; then
+        halt_engine "$(cat "$HALT_PENDING")" \
+            || fail halt_unconfirmed "a halt is still not recorded — nothing placed"
+        rh_alert "⛔ trd live engine HALTED (recorded late, after an earlier failure). Check, then: TRD_HOME=$TRD_LIVE_HOME deploy/trd-pod.sh engine resume"
+    fi
+    if [[ -s "$ACKS_PENDING" ]]; then
+        # Rebuilt whole: what is still unrecorded, each with its failed-pass
+        # count, into a temp file moved over the queue. Nothing appends to the
+        # queue before this runs (it is the first write of a pass, under the lock).
+        local left="$ACKS_PENDING.tmp.$$" intent flag value tries
+        : > "$left"
+        while IFS=$'\t' read -r intent flag value tries; do
+            [[ -n "$intent" ]] || continue
+            [[ "$tries" =~ ^[0-9]+$ ]] || tries=1
+            if ack_intent "$intent" "$flag" "$value"; then
+                rh_log "late ack $intent $flag ${value:0:80}"
+            elif grep -q IntentAckError <<<"$ACK_OUT"; then
+                rh_log "late ack refused $intent: ${ACK_OUT:0:200}"
+                rh_alert "⚠ trd live runner: could not record the broker's answer for intent $intent ($flag ${value:0:60}) — trd refused it (${ACK_OUT:0:120}). Check the broker app and 'trd engine intents'."
+            elif pod_budget_hit; then
+                # Not tried this pass: it does not count against it.
+                printf '%s\t%s\t%s\t%s\n' "$intent" "$flag" "$value" "$tries" >> "$left"
+            elif (( tries + 1 >= ACK_MAX_PASSES )); then
+                printf '%s\t%s\t%s\t%s\t%s\n' "$intent" "$flag" "$value" "$((tries + 1))" "$(date +%FT%T)" >> "$ACKS_DEAD"
+                rh_log "ack GIVEN UP $intent after $((tries + 1)) passes: ${ACK_OUT:0:200}"
+                rh_alert "🚨 trd live runner: gave up recording the broker's answer for intent $intent after $((tries + 1)) passes (${ACK_OUT:0:120}). It is NOT placed again by the runner. Check the broker app, then record it by hand:
+$(ack_by_hand "$intent" "$flag" "$value")"
+            else
+                printf '%s\t%s\t%s\t%s\n' "$intent" "$flag" "$value" "$((tries + 1))" >> "$left"
+            fi
+        done < "$ACKS_PENDING"
+        mv "$left" "$ACKS_PENDING"
+        remind_acks
+    fi
+    # No budget left = nothing placed this pass: its answers could not be booked.
+    if pod_budget_hit; then
+        fail pod_budget "pod budget (${RH_POD_BUDGET_SECONDS}s) spent in preflight — nothing placed, queue kept"
+    fi
+}
+# Anything left unrecorded is retried before the outbox is even read: an
+# unacked order still reads 'pending' there.
+if [[ -f "$HALT_PENDING" || -s "$ACKS_PENDING" ]]; then
+    preflight
+fi
 
 # --- 1. what the engine wants ------------------------------------------------
 OUTBOX=$(trd_retry engine outbox --json) || fail error "outbox: ${OUTBOX:0:200}"
@@ -174,6 +400,17 @@ HALTED=$(py 'import json,sys; print(int(bool(json.load(open(sys.argv[1])).get("h
 # runner anything the engine decided.
 py 'import json,sys; d=json.load(open(sys.argv[1])); o=d.get("orders") or []; json.dump([s for s in o if (s.get("side")=="sell" and s.get("rule")=="manual") or s.get("strategy")=="human"] if d.get("halted") else o, open(sys.argv[2],"w"))' \
     "$WORK/outbox.json" "$WORK/specs.json"
+# An intent whose broker answer is queued or given up on was placed already:
+# never hand it to the broker a second time.
+py '
+import json, os, sys
+skip = set()
+for path in sys.argv[2:]:
+    if os.path.exists(path):
+        skip |= {line.split("\t")[0] for line in open(path) if line.strip()}
+specs = json.load(open(sys.argv[1]))
+json.dump([s for s in specs if str(s.get("intent_id")) not in skip], open(sys.argv[1], "w"))
+' "$WORK/specs.json" "$ACKS_PENDING" "$ACKS_DEAD"
 N_SPECS=$(py 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$WORK/specs.json")
 
 # Which intents are out at the broker, for step 4 — read BEFORE placing, so a
@@ -197,6 +434,10 @@ if [[ "$N_SPECS" == 0 && "$N_OPEN" == 0 ]]; then
     DETAIL="idle$([[ "$HALTED" == 1 ]] && echo ' (halted)')"
     finish 0
 fi
+
+# Booking needs the cluster. Checked before any broker call, never after: an
+# order placed now could not be acked or its fill recorded.
+preflight
 
 # --- 2. review --------------------------------------------------------------
 if [[ "$N_SPECS" -gt 0 ]]; then
@@ -222,10 +463,11 @@ print({True: "on", False: "off", None: "unknown"}[r["approvals_on"]], len(r["cle
     rh_note_login OK ok approvals=on
     if [[ "$UNEXPECTED" != 0 ]]; then
         WHY=$(py 'import json,sys; print("; ".join(json.load(open(sys.argv[1]))["unexpected"])[:300])' "$WORK/review.json")
-        trd_retry engine halt --reason "live runner: unexpected broker call during review: $WHY" >/dev/null
-        rh_alert "⛔ trd live engine HALTED by the runner: the review session made a call no order asked for.
+        if halt_engine "live runner: unexpected broker call during review: $WHY"; then
+            rh_alert "⛔ trd live engine HALTED by the runner: the review session made a call no order asked for.
 $WHY
-Nothing was placed. Check, then: trd engine resume"
+Nothing was placed. Check, then: TRD_HOME=$TRD_LIVE_HOME deploy/trd-pod.sh engine resume"
+        fi
         fail error "unexpected call in review — halted"
     fi
     # Blocked specs stay pending and lapse at 16:00 on their own; the person is
@@ -256,26 +498,47 @@ It stays in the outbox and lapses at 16:00. Nothing for you to approve."
         DETAIL="dry run: $N_CLEAN of $N_SPECS reviewed clean, nothing placed"
         N_CLEAN=0
     fi
+    # A write that failed THIS pass stops all placing. Acks still queued from an
+    # earlier pass stop BUYS only: a stop-loss or exit must not wait on a
+    # bookkeeping backlog, and this pass's preflight round trip already worked.
+    if [[ "$WRITE_FAILED" == 1 && "$N_CLEAN" -gt 0 ]]; then
+        DETAIL="${DETAIL:+$DETAIL; }a write failed this pass — $N_CLEAN clean order(s) NOT placed"
+        N_CLEAN=0
+    fi
+    BUYS_HELD=0
+    [[ -s "$ACKS_PENDING" ]] && BUYS_HELD=1
     if [[ "$N_CLEAN" -gt 0 ]]; then
-        py '
+        read -r N_CLEAN N_HELD < <(py '
 import json, sys
 clean = set(json.load(open(sys.argv[1]))["clean"])
-json.dump([s for s in json.load(open(sys.argv[2])) if s["intent_id"] in clean], open(sys.argv[3], "w"))
-' "$WORK/review.json" "$WORK/specs.json" "$WORK/clean.json"
+specs = [s for s in json.load(open(sys.argv[2])) if s["intent_id"] in clean]
+kept = [s for s in specs if sys.argv[4] != "1" or s.get("side") == "sell"]
+json.dump(kept, open(sys.argv[3], "w"))
+print(len(kept), len(specs) - len(kept))
+' "$WORK/review.json" "$WORK/specs.json" "$WORK/clean.json" "$BUYS_HELD")
+        if [[ "$N_HELD" -gt 0 ]]; then
+            DETAIL="${DETAIL:+$DETAIL; }$N_HELD buy(s) held — earlier broker answers still unrecorded"
+        fi
+    fi
+    if [[ "$N_CLEAN" -gt 0 ]]; then
         "$RH_PY" "$RH_LIB_DIR/broker_stream.py" args --specs "$WORK/clean.json" --account "$ACCT" --tool place > "$WORK/place-args.json"
         rh_session "$WORK/place.jsonl" "You are a relay with no discretion. Load mcp__robinhood-trading__place_equity_order with ToolSearch (query 'select:mcp__robinhood-trading__place_equity_order'). Call place_equity_order once for EACH argument object in this JSON array, passing the object exactly as given, ref_id included — do not change, round, add or drop any field, and never invent a ref_id: $(cat "$WORK/place-args.json"). These orders were already reviewed; the customer approves each in the Robinhood app. If a call fails, do not retry it with different arguments. Call nothing else, then reply DONE." \
             ToolSearch mcp__robinhood-trading__place_equity_order
         "$RH_PY" "$RH_LIB_DIR/broker_stream.py" placed --stream "$WORK/place.jsonl" --specs "$WORK/clean.json" --account "$ACCT" > "$WORK/placed.json"
 
         # Record every answer, then deal with surprises. An ack that fails is
-        # retried next pass from the log, never by placing again.
+        # queued in ACKS_PENDING and retried first next pass (preflight), never
+        # answered by placing again: a queued intent is left out of the specs.
+        NEW_FAILED="$WORK/acks-new.tsv"
+        : > "$NEW_FAILED"
         while IFS=$'\t' read -r intent kind value; do
             case "$kind" in
                 approval) flag=--approval-id ;;
                 order) flag=--broker-order-id ;;
                 *) flag=--error ;;
             esac
-            if out=$(trd_retry engine outbox ack "$intent" "$flag" "$value" --notify --json); then
+            if ack_intent "$intent" "$flag" "$value"; then
+                out="$ACK_OUT"
                 [[ "$kind" == error ]] || PLACED=$((PLACED + 1))
                 # Whether the person was actually told (SB-1735): "None" = nothing to send.
                 told=$(py 'import json,sys; print(json.loads(sys.argv[1]).get("notified"))' "$out" 2>/dev/null || echo unknown)
@@ -285,21 +548,26 @@ json.dump([s for s in json.load(open(sys.argv[2])) if s["intent_id"] in clean], 
                 # close is never re-issued, so a silent rejection leaves it held.
                 [[ "$kind" == error && "$told" == False ]] && rh_alert "⚠ trd live runner: sell intent $intent was REJECTED by the broker (${value:0:120}) and the Telegram alert did not go out. Check 'trd engine intents'."
             else
-                rh_log "ACK FAILED $intent $kind $value: ${out:0:200}"
-                rh_alert "⚠ trd live runner: placed but could not record it — intent $intent, $kind $value. Do NOT re-place; run: trd engine outbox ack $intent $flag '$value'"
+                WRITE_FAILED=1
+                printf '%s\t%s\t%s\t%s\n' "$intent" "$flag" "$value" 1 >> "$NEW_FAILED"
+                rh_log "ACK FAILED $intent $kind $value: ${ACK_OUT:0:200}"
+                rh_alert "⚠ trd live runner: placed but could not record it — intent $intent, $kind $value. Do NOT re-place: the next pass records it first, and no buy is placed until it does. By hand: $(ack_by_hand "$intent" "$flag" "$value")"
             fi
         done < <(py '
 import json, sys
 for a in json.load(open(sys.argv[1]))["acks"]:
     print(a["intent_id"], a["kind"], a["value"].replace("\t", " ").replace("\n", " "), sep="\t")
 ' "$WORK/placed.json")
+        queue_acks "$NEW_FAILED"
+        if [[ -s "$NEW_FAILED" ]]; then date +%s > "$ACKS_ALERTED"; fi  # each was just alerted
 
         UNEXPECTED=$(py 'import json,sys; print("; ".join(json.load(open(sys.argv[1]))["unexpected"])[:300])' "$WORK/placed.json")
         if [[ -n "$UNEXPECTED" ]]; then
-            trd_retry engine halt --reason "live runner: order call no spec asked for: $UNEXPECTED" >/dev/null
-            rh_alert "⛔ trd live engine HALTED by the runner: an order call did not match any outbox spec.
+            if halt_engine "live runner: order call no spec asked for: $UNEXPECTED"; then
+                rh_alert "⛔ trd live engine HALTED by the runner: an order call did not match any outbox spec.
 $UNEXPECTED
-If an approval for it is waiting in the broker's app, DECLINE it. Then check and: trd engine resume"
+If an approval for it is waiting in the broker's app, DECLINE it. Then check and: TRD_HOME=$TRD_LIVE_HOME deploy/trd-pod.sh engine resume"
+            fi
             fail error "unexpected order call — halted"
         fi
         PLACE_AUTH=$(py 'import json,sys; print(json.load(open(sys.argv[1]))["auth"] or "")' "$WORK/placed.json")
@@ -311,6 +579,9 @@ If an approval for it is waiting in the broker's app, DECLINE it. Then check and
 fi
 
 # --- 4. read back and book ---------------------------------------------------
+if pod_budget_hit; then
+    fail pod_budget "pod budget (${RH_POD_BUDGET_SECONDS}s) spent — remaining acks queued, fills left for the next pass"
+fi
 if [[ "$N_OPEN" -gt 0 ]]; then
     APPROVAL_ARG=""
     [[ "$APPROVAL_IDS" != "[]" ]] && APPROVAL_ARG=" Then call get_trade_approvals with account_number \"$ACCT\" and approval_ids $APPROVAL_IDS."
@@ -325,7 +596,10 @@ if [[ "$N_OPEN" -gt 0 ]]; then
         fail error "no usable orders read for the fill snapshot"
     fi
     rh_note_login OK ok "orders read"
-    if FILLS=$(trd_retry engine fills "$WORK/snapshot.json" --notify --json); then
+    # Inside the live home, the only directory the pod can see.
+    mkdir -p "$TRD_LIVE_HOME/runner-io"
+    cp "$WORK/snapshot.json" "$TRD_LIVE_HOME/runner-io/snapshot.json"
+    if FILLS=$(trd_write_retry engine fills "$TRD_LIVE_HOME/runner-io/snapshot.json" --notify --json); then
         BOOKED=$(py 'import json,sys; print(sum(1 for a in json.loads(sys.argv[1]).get("applied", []) if a.get("to_status") == "filled"))' "$FILLS" 2>/dev/null || echo 0)
         # Kept two weeks: the broker's own record of what trd booked from.
         cp "$WORK/snapshot.json" "$WORK/snapshot-$(date +%Y%m%dT%H%M%S).json"
@@ -333,6 +607,7 @@ if [[ "$N_OPEN" -gt 0 ]]; then
     else
         # A conflict exits non-zero and has already alerted (--notify); say so
         # in the heartbeat rather than hiding it.
+        WRITE_FAILED=1
         STATUS=error DETAIL="fills: ${FILLS:0:200}"
     fi
 fi

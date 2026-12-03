@@ -1,10 +1,23 @@
+import atexit
+import contextlib
+import json
 import os
+import signal
+import socket
+import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
 
-from trd.errors import DatabaseBusyError, SchemaBehindError
+from trd.errors import (
+    DatabaseBusyError,
+    HostWriteInProgressError,
+    HostWriteRefusedError,
+    SchemaBehindError,
+    TrdError,
+)
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
@@ -44,11 +57,116 @@ def _backoff() -> tuple[float, ...]:
     return waits + (poll,) * max(1, round(extra / poll))
 
 
+# Written by scripts/deploy-k3s.sh into every engine home it deploys (SB-1910).
+K3S_OWNED_MARKER = ".k3s-owned"
+# Written while a host command writes a k3s-owned home under TRD_ALLOW_HOST_WRITE;
+# a pod refuses to write while it is there. JSON {pid, host, started_at}. Removed
+# when the invocation ends, on SIGTERM/SIGINT and at exit — and a SIGKILL can still
+# strand it, so a pod treats one older than HOST_WRITE_MARKER_MAX_AGE as stale:
+# a stuck marker must never stop every scan for good.
+HOST_WRITE_MARKER = ".host-write-in-progress"
+HOST_WRITE_MARKER_MAX_AGE = timedelta(hours=2)
+_host_writes: set[Path] = set()
+_handlers_installed = False
+
+
+def release_host_writes() -> None:
+    """Remove every .host-write-in-progress this process wrote. Idempotent."""
+    for home in _host_writes:
+        (home / HOST_WRITE_MARKER).unlink(missing_ok=True)
+    _host_writes.clear()
+
+
+_remove_host_write_markers = release_host_writes  # what atexit runs
+
+
+def _on_sigterm(signum: int, _frame: object) -> None:
+    # Unwind like Ctrl-C does (finally blocks close the connection), then
+    # atexit removes the marker — after the write, never during it.
+    raise SystemExit(128 + signum)
+
+
+def _install_release_hooks() -> None:
+    global _handlers_installed
+    if _handlers_installed:
+        return
+    _handlers_installed = True
+    atexit.register(release_host_writes)
+    # SIGINT already unwinds (KeyboardInterrupt) to atexit; SIGTERM's default
+    # kills without it, so it is made to unwind the same way. Only the main
+    # thread may set a handler, and a custom one already there is left alone.
+    with contextlib.suppress(ValueError):
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+
+
+def _marker_age(marker: Path) -> timedelta:
+    """How long ago the marker's writer started: its started_at, else its mtime."""
+    now = datetime.now(UTC)
+    try:
+        started = datetime.fromisoformat(json.loads(marker.read_text())["started_at"])
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+    except (OSError, ValueError, KeyError, TypeError):
+        try:
+            started = datetime.fromtimestamp(marker.stat().st_mtime, UTC)
+        except OSError:
+            return timedelta(0)
+    return now - started
+
+
+def refuse_host_writer(db_path: Path) -> None:
+    """Refuse a read-write open of a k3s-owned home from outside the cluster.
+
+    The homes are hostPath shares from the Mac into the cluster VM, and DuckDB's
+    file lock does not cross that share: a writer on the Mac and one in a pod
+    both get the lock, and rows are silently lost or the file corrupts. Pod to
+    pod the lock works, so inside the cluster (KUBERNETES_SERVICE_HOST is set in
+    every pod) a write goes ahead — unless the Mac is writing the home under the
+    override right now. Read-only opens never come here.
+
+    Called by `connect`, and first by any command that deletes or creates files
+    in the home before it connects (`restore --force`).
+    """
+    home = db_path.parent
+    if os.environ.get("KUBERNETES_SERVICE_HOST"):
+        marker = home / HOST_WRITE_MARKER
+        if marker.exists():
+            if _marker_age(marker) < HOST_WRITE_MARKER_MAX_AGE:
+                raise HostWriteInProgressError(str(home))
+            print(
+                f"WARNING: {marker} is older than {HOST_WRITE_MARKER_MAX_AGE} — treated as "
+                "stale (a host write killed before it could remove it) and IGNORED. "
+                "Remove it once you have checked nothing on the Mac is writing.",
+                file=sys.stderr,
+            )
+        return
+    if not (home / K3S_OWNED_MARKER).exists():
+        return
+    if os.environ.get("TRD_ALLOW_HOST_WRITE") != "1":
+        raise HostWriteRefusedError(str(home))
+    if home not in _host_writes:
+        _install_release_hooks()
+        (home / HOST_WRITE_MARKER).write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "host": socket.gethostname(),
+                    "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                }
+            )
+            + "\n"
+        )
+        _host_writes.add(home)
+
+
 def connect(db_path: Path) -> duckdb.DuckDBPyConnection:
     """Open (creating if needed) the database and bring schema up to date.
 
     Retries while another process holds the single-writer lock. See _BACKOFF_SECONDS.
+    Refuses a k3s-owned home from outside the cluster (refuse_host_writer).
     """
+    refuse_host_writer(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     waits = _backoff()
     for attempt in range(len(waits) + 1):
@@ -80,6 +198,9 @@ def connect_read_only(db_path: Path) -> duckdb.DuckDBPyConnection:
     column it lacks (SB-1453). Same lock retry as `connect`, since a scan
     holding the writer lock keeps readers out too.
     """
+    if not db_path.exists():
+        # DuckDB cannot create a file read-only; its own error is a raw IOException.
+        raise TrdError(f"No database at {db_path}. Run 'trd init' first.")
     waits = _backoff()
     for attempt in range(len(waits) + 1):
         try:

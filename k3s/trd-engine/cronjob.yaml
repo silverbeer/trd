@@ -42,6 +42,11 @@ spec:
               image: trd:latest
               imagePullPolicy: Never # locally built, imported with ctr
               env:
+                # The owner's private names a message must never carry (SB-1910):
+                # the trd-private-terms Secret, made by deploy-k3s.sh from
+                # ~/.config/trd/private-terms.txt. Missing = built-in rules only.
+                - name: TRD_PRIVATE_TERMS
+                  value: /etc/trd-private/private-terms.txt
                 - name: TRD_HOME
                   value: /data
                 - name: TZ
@@ -91,11 +96,18 @@ spec:
                   drop:
                     - ALL
               volumeMounts:
+                - name: private-terms
+                  mountPath: /etc/trd-private
+                  readOnly: true
                 - name: trd-home
                   mountPath: /data
                 - name: quote-cache
                   mountPath: /quote-cache
           volumes:
+            - name: private-terms
+              secret:
+                secretName: trd-private-terms
+                optional: true
             # The DuckDB file lives on the node so you can read it from the host:
             #   TRD_HOME=~/.trd-engine trd engine report
             # EDIT this path for the machine you deploy to.

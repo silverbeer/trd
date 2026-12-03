@@ -66,6 +66,11 @@ spec:
                 - swing=/engines/swing,day=/engines/day,swing20=/engines/swing20,live=/engines/live
                 - --notify
               env:
+                # The owner's private names a message must never carry (SB-1910):
+                # the trd-private-terms Secret, made by deploy-k3s.sh from
+                # ~/.config/trd/private-terms.txt. Missing = built-in rules only.
+                - name: TRD_PRIVATE_TERMS
+                  value: /etc/trd-private/private-terms.txt
                 - name: TRD_DB_WAIT_SECONDS
                   # Wait out a close sync holding the writer lock (it ran 16:16
                   # to 16:21 on 2026-11-02 and the 16:20 live report gave up after
@@ -99,6 +104,9 @@ spec:
                   drop:
                     - ALL
               volumeMounts:
+                - name: private-terms
+                  mountPath: /etc/trd-private
+                  readOnly: true
                 # The same homes the bot mounts, under the same names, so the
                 # engine called "day" in chat is the engine called "day" here.
                 - name: swing-home
@@ -112,6 +120,10 @@ spec:
                 - name: live-home  # live-only
                   mountPath: /engines/live  # live-only
           volumes:
+            - name: private-terms
+              secret:
+                secretName: trd-private-terms
+                optional: true
             # EDIT these paths for the machine you deploy to — deploy-k3s.sh rewrites
             # them by the suffix each one already carries.
             #

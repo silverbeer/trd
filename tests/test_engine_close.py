@@ -405,7 +405,7 @@ def test_a_lapsed_manual_close_alert_asks_for_it_again(engine, conn, provider):
     assert [r.intent.id for r in scan.expired_exits] == [intent.id]
     (msg,) = expired_exit_messages(scan, "live")
     assert "manual close of AAA expired unapproved" in msg
-    assert "Run 'trd engine close AAA' again in session" in msg
+    assert "deploy/trd-pod.sh engine close AAA' again in session" in msg
     # Neither promise of the rule-exit alert holds for a manual close.
     assert "re-issues" not in msg and "sell in your broker app" not in msg
 
@@ -478,7 +478,7 @@ def test_cli_rejected_manual_close_alerts_the_private_chat(
     (sent,) = _no_telegram
     assert sent["chat_id"] == "555"  # the private alert chat, never the channel
     assert "manual close of AAA was REJECTED by the broker: place failed" in sent["text"]
-    assert "run 'trd engine close AAA' again" in sent["text"]
+    assert "deploy/trd-pod.sh engine close AAA' again" in sent["text"]
 
 
 # --------------------------------------------- free-text reasons (SB-1741 review)

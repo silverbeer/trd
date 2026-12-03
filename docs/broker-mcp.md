@@ -304,8 +304,11 @@ Follow these steps exactly, in order.
      order until the user approves it in the app.
 
      ```bash
-     TRD_HOME=~/.trd-live trd engine outbox ack <intent_id> --approval-id <approval_id> --notify
+     TRD_HOME=~/.trd-live deploy/trd-pod.sh engine outbox ack <intent_id> --approval-id <approval_id> --notify
      ```
+
+     An ack WRITES the live home, so it runs in a pod (SB-1910); `trd` on the
+     Mac refuses it. Reading (`outbox`, `intents`) stays plain `trd`.
 
      `--notify` sends the user "approve … in the broker's app — expires 16:00 ET"
      in the live alert chat.
@@ -313,8 +316,8 @@ Follow these steps exactly, in order.
    - An **error** (the place call failed, nothing reached the broker):
      `--error "<the error text>" --notify`. On a sell, `--notify` tells the user
      in the live alert chat that the exit was rejected — a manual close (`rule:
-     "manual"`) is never re-issued by a scan, so they must run `trd engine close`
-     again.
+     "manual"`) is never re-issued by a scan, so they must run `TRD_HOME=~/.trd-live
+     deploy/trd-pod.sh engine close` again.
 
    The same ack twice is a no-op. An ack against an intent already resolved, or
    with a different approval or order id than the one recorded, is refused and
@@ -325,12 +328,13 @@ Follow these steps exactly, in order.
    the spec's own `ref_id` — trd never mints another one for the same intent.
 
 6. **Later, bring the outcome back.** Call `get_equity_orders` and
-   `get_trade_approvals`, write the results as-is to one file as
+   `get_trade_approvals`, write the results as-is to one file **under
+   `~/.trd-live/runner-io/`** (the only directory the pod sees) as
    `{"orders": [...], "approvals": [...]}`, then:
 
    ```bash
-   TRD_HOME=~/.trd-live trd engine fills fills.json --notify
-   TRD_HOME=~/.trd-live trd engine reconcile positions.json
+   TRD_HOME=~/.trd-live deploy/trd-pod.sh engine fills ~/.trd-live/runner-io/fills.json --notify
+   TRD_HOME=~/.trd-live trd engine reconcile positions.json     # read-only: runs on the Mac
    ```
 
    The fill ingest books the fills (an approved order carries the approval's id as
@@ -389,9 +393,25 @@ ET, with nobody at the keyboard. The person's part is the phone:
 | read the outbox and the open intents | `trd engine outbox --json`, `trd engine intents --json` — nothing to do = no session, no cost |
 | review each spec | headless `claude -p` → `get_trade_approval_setting` + `review_equity_order`. Any `order_checks` → not placed, the person is told once, the intent lapses at 16:00 |
 | refuse without approvals | approvals OFF (or unreadable) → nothing placed, alert. Unattended, the phone tap is the only person in the loop |
-| place the clean ones | a second session → `place_equity_order` with the spec's `ref_id`, then `outbox ack --approval-id … --notify` (the message above) |
-| read back and book | a third session → `get_equity_orders` + `get_trade_approvals` for the open intents → `trd engine fills --notify` |
+| place the clean ones | a second session → `place_equity_order` with the spec's `ref_id`, then `outbox ack --approval-id … --notify` (the message above), in a pod |
+| read back and book | a third session → `get_equity_orders` + `get_trade_approvals` for the open intents → `trd engine fills --notify`, in a pod (snapshot via `~/.trd-live/runner-io/`) |
 | heartbeat | `~/.trd-live/runner.json` every pass; `trd engine watchdog` alarms when it is 25+ minutes old in the session |
+
+**Writes run in a pod (SB-1910).** The reads above open the live home read-only
+on the Mac; every write — `outbox ack`, `fills`, `halt` — runs through
+`deploy/trd-pod.sh` as a one-off Job cloned from `trd-live-scan`, because DuckDB's
+lock does not cross the share into the cluster VM and a Mac writer races the scan.
+Before any broker call, a pass with work makes a real pod round trip
+(`engine status --json` in a pod) and stops (`cluster_down` in the heartbeat, one
+alert to the private chat, another when it is back) when it fails: an order
+nothing can book is never placed. trd-pod.sh exit 2 (refused: misconfigured) is
+alerted as such, `pod_refused`, not as an outage. A halt that did not land is kept in
+`~/.local/state/trd/` and retried first next pass; nothing is placed until it is
+recorded. An ack that did not land is queued there (`acks-pending.tsv`) and retried
+first; its intent is never placed again. While one is queued, BUYS wait and SELLS
+are still placed (this pass's round trip worked and none of its writes failed).
+After 3 failed passes it moves to `acks-dead.tsv`, with one alert carrying the
+by-hand `outbox ack`. A pass spends at most `RH_POD_BUDGET_SECONDS` (600) in pods.
 
 **The model makes the calls; it never reports them.** Every session runs with
 `--output-format stream-json`, and `deploy/broker_stream.py` reads each tool call's

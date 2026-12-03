@@ -61,7 +61,7 @@ for it. An order call nothing asked for halts the engine.
 | an order is waiting for you | private chat | `💵 LIVE: approve BUY NVDA 0.104712 sh (~$20.00 @ 191.00) in your broker app — expires 16:00 ET` + the reason |
 | it filled | channel | `[💵 live] filled BUY NVDA 0.104712 @ 190.88 (scan saw 191.00, -0.06%)`; a sell adds realized $ and R |
 | rejected, expired, or the broker's review flagged it | private chat | what happened; nothing for you to do |
-| an **exit** still waiting 15 min (SB-1735) | private chat | `🚨 💵 LIVE: STOP LOSS EXIT waiting 25 min — XYZ …` — waiting on your approval, or not placed. Repeats every 30 min until answered. **No request in the broker app? Sell by hand, then `trd engine fills`** |
+| an **exit** still waiting 15 min (SB-1735) | private chat | `🚨 💵 LIVE: STOP LOSS EXIT waiting 25 min — XYZ …` — waiting on your approval, or not placed. Repeats every 30 min until answered. **No request in the broker app? Sell by hand, then `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine fills ~/.trd-live/runner-io/snapshot.json`** |
 | an **exit** expired unfilled at 16:00 (SB-1735) | private chat | `🚨 💵 LIVE: STOP LOSS EXIT EXPIRED unfilled — XYZ is still held`; the next scan in session re-issues it |
 | an approval request could not be sent | private chat (runner) | `⚠ trd live runner: intent N is waiting on a broker approval, and the Telegram request did not go out` — check the broker app |
 | The broker login lapsed, or approvals switched off | private chat | how to fix it; reminders ≤ every 3h in the session; an all-clear |
@@ -209,11 +209,31 @@ a moment" to "gone".
 Decline it in the broker's app. The runner never re-places a declined order;
 the next read-back marks it cancelled.
 
+### Commands that change the live engine run in a pod
+
+`~/.trd-live` is written by k3s pods, and DuckDB's lock does not cross the share from
+this Mac into the cluster VM: a write from here races the scan and loses rows (SB-1910).
+So trd on the Mac **refuses** to open it read-write (`HostWriteRefusedError`). Reading
+works as before (`TRD_HOME=~/.trd-live trd engine status`, `positions`, `intents`, …).
+Every command below that changes something runs from the checkout as
+`deploy/trd-pod.sh <the trd arguments>` — same output, same exit code, run in a one-off
+pod cloned from `trd-live-scan`. It needs the cluster up. It never guesses the home:
+`TRD_HOME=~/.trd-live` is set below because `trd-pod.sh` refuses without one. A file
+it reads (a fill snapshot) goes under `~/.trd-live/runner-io/`.
+
+Writing from the Mac anyway (a restore): suspend every CronJob that mounts the home,
+`launchctl bootout gui/$(id -u)/io.silverbeer.trd.live-runner` (it would keep
+creating pods), then run with `TRD_ALLOW_HOST_WRITE=1`. trd marks the home
+`.host-write-in-progress` while that command runs, and pods refuse to write it; if
+the command was killed, remove the marker by hand (pods ignore one over 2 hours old,
+with a warning, so a forgotten marker cannot stop the scans for good). Then unsuspend and `launchctl
+bootstrap` the runner again.
+
 ### Pause the engine — the kill switch
 
 ```bash
-TRD_HOME=~/.trd-live trd engine halt --reason "pausing"
-TRD_HOME=~/.trd-live trd engine resume          # to undo
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine halt --reason "pausing"
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine resume          # to undo
 ```
 
 Halted: the scan writes no buys and the outbox hands the runner **nothing the
@@ -224,13 +244,13 @@ its exits — *Human slots*, below): the outbox still hands those over.
 
 > ⚠ **With open positions, halting means you manage the exits.** A stop the
 > engine would have sold at becomes a recorded intent nobody places. Watch the
-> positions (`trd engine positions`) and close by hand with `trd engine close`,
+> positions (`trd engine positions`) and close by hand with `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine close`,
 > or use *Wind down* instead.
 
 ### Close one position
 
 ```bash
-TRD_HOME=~/.trd-live trd engine close NVDA --reason "taking it off" [--rm] [--notify]
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine close NVDA --reason "taking it off" [--rm] [--notify]
 ```
 
 Writes a SELL for everything still held (rule `manual`) exactly as an exit rule
@@ -263,10 +283,10 @@ A paper engine sells at the quote immediately.
 ### Human slots — you pick the entry, the engine runs the exit
 
 ```bash
-TRD_HOME=~/.trd-live trd engine human set --slots 2 --capital 1000   # once; deposit it at the broker
-TRD_HOME=~/.trd-live trd engine human buy NVDA --note "why"         # in session only
-TRD_HOME=~/.trd-live trd engine human run NVDA [--off]              # let a winner run
-TRD_HOME=~/.trd-live trd engine human                               # the sleeve at a glance
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine human set --slots 2 --capital 1000   # once; deposit it at the broker
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine human buy NVDA --note "why"         # in session only
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine human run NVDA [--off]              # let a winner run
+TRD_HOME=~/.trd-live trd engine human                        # the sleeve at a glance (read-only)
 ```
 
 - **The buy** is sized to one human slot (human capital / slots), with the stop
@@ -284,7 +304,7 @@ TRD_HOME=~/.trd-live trd engine human                               # the sleeve
 - **Guard.** The engine's caps, kill switch and loss stop ignore the human
   sleeve. The human sleeve has its own loss stop (`--max-loss`, default 20% of
   its capital): tripped, it halts human BUYS only — exits keep running —
-  until `trd engine human resume`.
+  until `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine human resume`.
 - **One owner per name.** The scan never buys a name in a human slot; a human
   buy of a name the engine holds is refused. Human slots never count against the
   engine's slots.
@@ -298,7 +318,7 @@ The caps apply to buys only, so a tiny order cap stops entries while every exit
 is still placed for your approval:
 
 ```bash
-TRD_HOME=~/.trd-live trd engine guard --max-order 0.01
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine guard --max-order 0.01
 ```
 
 Each position closes on its own rule (stop, target, trail, time). Undo with
@@ -329,7 +349,8 @@ watchdog too (below) if this is more than a moment.
 ### Emergency — nothing may trade, now
 
 1. **Decline** any approval waiting in the broker's app.
-2. `TRD_HOME=~/.trd-live trd engine halt --reason "emergency"`
+2. `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine halt --reason "emergency"` (cluster down: skip it — no
+   scan is running either — and do step 3)
 3. `launchctl unload ~/Library/LaunchAgents/io.silverbeer.trd.live-runner.plist`
 
 With approvals on, step 1 alone guarantees nothing executes: no order runs
@@ -349,8 +370,12 @@ books need fixing instead (*Selling in the app*).
 
    ```bash
    launchctl unload ~/Library/LaunchAgents/io.silverbeer.trd.live-runner.plist
-   kubectl delete cronjob trd-live-scan trd-live-queue -n trd
+   kubectl delete cronjob trd-live-scan trd-live-queue trd-live-report trd-human-brief -n trd
+   rm ~/.trd-live/.k3s-owned     # no pod writes it now: hand it back to the Mac
    ```
+
+   Remove `.k3s-owned` only once nothing in the cluster mounts the home — that
+   marker is what stops this Mac racing the pods (SB-1910).
 
 3. Take the home out of the shared jobs — move it aside, and the deploy script
    drops it from the report, review and bot:
@@ -380,17 +405,17 @@ trd engine report` still works on it.
 | 🔴 *…FAILED* with *did not connect in time* | the broker's MCP was still `pending` after the session started and its retry, so the pass placed nothing. This is not a sign-out (SB-1508) | wait; it clears within a pass or two. Still failing after an hour: `/mcp` as above |
 | ⚠️ *Today's IRA report failed* | `deploy/alloc-report.sh` exited non-zero; the report was not sent. With *behind the installed build*, a runner install brought a migration the portfolio home never got (SB-1524) | `deploy/live-runner.sh install` (it now migrates the portfolio home), then `~/.trd-runner/bin/alloc-report.sh` to resend today's |
 | 🔴 *Trade approvals are OFF* | someone turned approvals off; the runner refuses to place | The broker app → Agent Settings → Safety Controls → approvals on |
-| ⛔ *HALTED by the runner* | an order call didn't match any intent | **decline** anything unexpected in the app, read `~/Library/Logs/trd-live-runner.log`, then `trd engine resume` |
-| ⛔ *HALTED by its loss stop* | −$20 reached (realized + unrealized) | decide deliberately; `trd engine resume` only after looking at why |
+| ⛔ *HALTED by the runner* | an order call didn't match any intent | **decline** anything unexpected in the app, read `~/Library/Logs/trd-live-runner.log`, then `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine resume` |
+| ⛔ *HALTED by its loss stop* | −$20 reached (realized + unrealized) | decide deliberately; `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine resume` only after looking at why |
 | 💵 *NOT placed — the broker's review flagged it* | the pre-trade check found a problem (e.g. buying power) | nothing; it lapses at 16:00. Recurring = look at `trd engine cash` |
-| 🟠 *live runner last ran N minutes ago* | the launchd job stopped or is stuck | `launchctl list \| grep live-runner`; the log; a stale lock clears itself after 20 min |
+| 🟠 *live runner last ran N minutes ago* | the launchd job stopped or is stuck | `launchctl list \| grep live-runner`; the log; a lock whose pass is gone clears itself; one held over 90 min is taken over |
 | 🟠 *stuck order intent(s)* | the broker held an order past its session, or an approval past 16:00 | `TRD_HOME=~/.trd-live trd engine intents`; the next runner pass usually resolves it |
-| ⚠ *placed but could not record it* | the order reached the broker but the ack failed | **do not re-place**; run the `outbox ack` command in the message |
+| ⚠ *placed but could not record it* | the order reached the broker but the ack failed | **do not re-place**; run the `TRD_HOME=~/.trd-live deploy/trd-pod.sh engine outbox ack` command in the message |
 
 ### Selling in the app
 
 trd only knows about orders it asked for. To sell one position yourself, use
-`trd engine close SYMBOL` (*Close one position*) **instead of** the app: trd asks
+`TRD_HOME=~/.trd-live deploy/trd-pod.sh engine close SYMBOL` (*Close one position*) **instead of** the app: trd asks
 for the sale, so the fill is matched and the books stay right.
 
 If you have **already** sold an engine position in the broker app, do **not** run
@@ -398,7 +423,7 @@ If you have **already** sold an engine position in the broker app, do **not** ru
 The app sale shows up in `trd engine fills` as *unmatched* (reported, never
 booked), trd still thinks the position is open, and its stop and the exit rules
 keep running on it. `trd sell` refuses engine-held symbols on purpose. Halt the
-engine (`trd engine halt`) so nothing more is asked for, confirm the gap with
+engine (`TRD_HOME=~/.trd-live deploy/trd-pod.sh engine halt`) so nothing more is asked for, confirm the gap with
 `trd engine reconcile` (the name reads `MISSING AT BROKER`), and ask for help
 fixing the books: trd has no command that books a sale it did not ask for.
 
@@ -409,7 +434,7 @@ fixing the books: trd has no command that books a sale it did not ask for.
 | live engine database | `~/.trd-live/trd.duckdb` (never in iCloud) |
 | runner + login-check log | `~/Library/Logs/trd-live-runner.log` (tagged `[runner]` / `[probe]`) |
 | runner heartbeat | `~/.trd-live/runner.json` |
-| runner's last broker snapshots | `~/.local/state/trd/runner/snapshot-*.json` (kept 14 days) |
+| runner's last broker snapshots | `~/.local/state/trd/runner/snapshot-*.json` (kept 14 days); the one being booked is copied to `~/.trd-live/runner-io/snapshot.json` so the pod can read it |
 | pinned runner code | `~/.trd-runner/` (`VERSION` = the sha) |
 | runner secrets | `~/.config/trd/live.env`, chmod 600 — never commit, never `cat` |
 | runner permissions | `deploy/live-runner-settings.json` |
@@ -426,7 +451,7 @@ trd engine positions       # open trades: entry, stop, target, R
 trd engine live-report     # the 16:20 message, printed here (no --notify)
 trd engine human brief     # the 16:45 brief for your own picks, printed here
 trd engine outbox          # what the runner would place right now
-trd engine close SYM       # sell one position by hand (you approve in the app)
+TRD_HOME=~/.trd-live deploy/trd-pod.sh engine close SYM   # sell one position by hand (you approve in the app)
 trd engine cash            # settled vs unsettled, bridge, buying power
 trd engine report          # per-strategy scorecard
 RH_DRY_RUN=1 ~/.trd-runner/bin/live-runner.sh   # a review-only pass

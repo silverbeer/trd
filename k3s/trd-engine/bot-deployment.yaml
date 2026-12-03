@@ -35,6 +35,11 @@ spec:
           # the scan are the same image with different arguments.
           args: ["bot", "serve"]
           env:
+            # The owner's private names a message must never carry (SB-1910):
+            # the trd-private-terms Secret, made by deploy-k3s.sh from
+            # ~/.config/trd/private-terms.txt. Missing = built-in rules only.
+            - name: TRD_PRIVATE_TERMS
+              value: /etc/trd-private/private-terms.txt
             - name: TZ
               value: America/New_York
             - name: NO_COLOR
@@ -72,6 +77,9 @@ spec:
               drop:
                 - ALL
           volumeMounts:
+            - name: private-terms
+              mountPath: /etc/trd-private
+              readOnly: true
             # Each engine home, mounted under the name used in TRD_BOT_ENGINES.
             # Only these — a bot that could see the whole home directory could
             # find the real portfolio's database.
@@ -86,6 +94,10 @@ spec:
             - name: live-home  # live-only
               mountPath: /engines/live  # live-only
       volumes:
+        - name: private-terms
+          secret:
+            secretName: trd-private-terms
+            optional: true
         # EDIT these paths for the machine you deploy to, same as the CronJob's.
         - name: swing-home
           hostPath:

@@ -428,7 +428,7 @@ def test_message_carries_every_block_and_passes_the_privacy_guard(
         "<b>Set aside</b>: HELD",
         "Room for <b>2</b> of 2 human slots",
         "A screen, not a recommendation",
-        "trd engine human buy SYM",
+        "deploy/trd-pod.sh engine human buy SYM",
     ):
         assert part in text, part
     assert "brokerage" not in text  # the account is never named
