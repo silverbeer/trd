@@ -94,9 +94,14 @@ from trd.cli.render import (
     sweep_renderables,
 )
 from trd.config import DEFAULT_ACCOUNT, get_settings, missing_explicit_home
-from trd.db.connection import connect, connect_read_only
+from trd.db.connection import (
+    connect,
+    connect_read_only,
+    refuse_host_writer,
+    release_host_writes,
+)
 from trd.engine.bars import DAILY
-from trd.errors import MissingHomeError, TrdError
+from trd.errors import HostWriteRefusedError, MissingHomeError, TrdError
 from trd.models import (
     AccountType,
     BrokerSnapshot,
@@ -134,6 +139,7 @@ from trd.notify.messages import (
     review_message,
     sunday_prep_message,
 )
+from trd.notify.privacy import private_terms
 from trd.notify.telegram import LIVE_LABEL, TelegramNotifier
 from trd.notify.telegram import from_env as notify_from_env
 from trd.providers import YFinanceProvider
@@ -299,19 +305,62 @@ def _exit_service() -> ExitTriggerService:
     return ExitTriggerService(connect(settings.db_path), YFinanceProvider())
 
 
+# Engine connections a command opened, closed when the invocation ends.
+_engine_conns: list[duckdb.DuckDBPyConnection] = []
+
+
+def _close_engine_conns() -> None:
+    while _engine_conns:
+        _engine_conns.pop().close()
+    # A host write under TRD_ALLOW_HOST_WRITE is over when the invocation is:
+    # its .host-write-in-progress goes now, not only at process exit.
+    release_host_writes()
+
+
+def _release_conn(conn: duckdb.DuckDBPyConnection) -> None:
+    """Close a connection early and stop tracking it — for loops (monitor) that
+    open one per pass, which would otherwise pile up until the command ends."""
+    conn.close()
+    for i, tracked in enumerate(_engine_conns):
+        if tracked is conn:
+            del _engine_conns[i]
+            break
+
+
+def _closed_with_command(conn: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+    """Have `conn` closed when this invocation ends, however it ends.
+
+    One process can hold a file read-write or read-only, never both at once
+    (DuckDB refuses the second configuration). A command is one process in use,
+    but driven in-process — as the tests do — a connection kept alive by a
+    traceback would refuse the next command's other mode (SB-1910)."""
+    _engine_conns.append(conn)
+    return conn
+
+
 def _engine_service() -> EngineService:
     settings = get_settings()
-    return EngineService(connect(settings.db_path), YFinanceProvider())
+    return EngineService(_closed_with_command(connect(settings.db_path)), YFinanceProvider())
+
+
+def _engine_service_ro() -> EngineService:
+    """For commands that only read: a read-only connection, so they work on a
+    k3s-owned home from the Mac and never migrate it from there (SB-1910). A
+    write through it fails in DuckDB rather than racing a pod."""
+    settings = get_settings()
+    conn = _closed_with_command(connect_read_only(settings.db_path))
+    return EngineService(conn, YFinanceProvider())
 
 
 def _reconcile_service() -> ReconcileService:
     """No provider: reconciliation is arithmetic over a snapshot file and the
     database, and must stay answerable when the market data source is down."""
     settings = get_settings()
-    return ReconcileService(connect(settings.db_path))
+    # Read-only (SB-1910): a diff never writes, so it runs on a k3s-owned home.
+    return ReconcileService(_closed_with_command(connect_read_only(settings.db_path)))
 
 
-def _prefetched_quotes(symbols_of) -> dict:
+def _prefetched_quotes(symbols_of, read_only: bool = False) -> dict:
     """Fetch quotes with the database closed, then hand them to the real call.
 
     DuckDB allows one writer, so any connection this process holds blocks every
@@ -320,12 +369,13 @@ def _prefetched_quotes(symbols_of) -> dict:
     which is what made the CLI unusable against a live engine during market hours.
 
     Two short connections either side of the network call cost about 20ms each.
+    `read_only` for a caller whose second connection is read-only too.
     """
-    service = _engine_service()
+    service = _engine_service_ro() if read_only else _engine_service()
     try:
         symbols = symbols_of(service)
     finally:
-        service.conn.close()
+        _release_conn(service.conn)
     if not symbols:
         return {}
     # Scan pods share one quote cache (SB-1509): the four engines' universes
@@ -398,6 +448,8 @@ def _reset_output_mode(ctx: typer.Context) -> None:
     """
     global _json_mode
     _json_mode = False
+    _close_engine_conns()
+    ctx.call_on_close(_close_engine_conns)
     if ctx.invoked_subcommand in _CREATES_HOME | _NO_HOME or ctx.resilient_parsing:
         return
     if ctx.invoked_subcommand in _MULTI_HOME:
@@ -463,7 +515,20 @@ def _emit_json(payload: Any) -> None:
     print(_json.dumps(payload, default=str, separators=(",", ":")))
 
 
+# The process's own arguments, set by main() — the console entry point — so a
+# refusal can print the exact command to run instead. Unset when the app is
+# driven in-process, where sys.argv belongs to someone else.
+_entry_args: list[str] | None = None
+
+
+def _name_command(exc: TrdError) -> TrdError:
+    if isinstance(exc, HostWriteRefusedError) and _entry_args:
+        exc.set_args(_entry_args)
+    return exc
+
+
 def _fail(exc: TrdError) -> None:
+    _name_command(exc)
     if _json_mode:
         # On stdout on purpose, so one `| jq` handles success and failure alike.
         # The non-zero exit is what distinguishes them.
@@ -771,7 +836,7 @@ def equity(
     how far back you've synced (use 'trd sync --years N' for a longer curve).
     """
     lookback = days if days > 0 else (months * 30 if months > 0 else None)
-    service = EquityCurveService(connect(get_settings().db_path))
+    service = EquityCurveService(connect_read_only(get_settings().db_path))
     try:
         curve = service.curve(account, lookback_days=lookback, include_simulation=include_all)
     except TrdError as exc:
@@ -1991,7 +2056,7 @@ def backup(
     from trd.services.backup import export_data
 
     settings = get_settings()
-    conn = connect(settings.db_path)
+    conn = connect_read_only(settings.db_path)  # an export only reads (SB-1910)
     try:
         data = export_data(conn)
     finally:
@@ -2021,6 +2086,9 @@ def restore(
 
     settings = get_settings()
     db_path = settings.db_path
+    # Before anything is deleted: --force on a k3s-owned home must be refused
+    # here, not by connect() after the database is already gone (SB-1910).
+    refuse_host_writer(db_path)
     if force and db_path.exists():
         # Rebuild from scratch — restore is insert-only into a fresh database.
         db_path.unlink()
@@ -2422,7 +2490,7 @@ def _notify_scan(result: ScanResult, label: str | None = None) -> None:
         _send(expired, alert=True)
 
 
-def _send(messages: list[str], alert: bool = False) -> bool:
+def _send(messages: list[str], alert: bool = False, live: bool = False) -> bool:
     """Deliver to the channel, or with `alert` to the live alert chat. Missing
     configuration and delivery failures are warnings, never errors: whatever the
     message reports has already been recorded.
@@ -2433,6 +2501,14 @@ def _send(messages: list[str], alert: bool = False) -> bool:
         return True
     warn = lambda text: err_console.print(f"[yellow]warning:[/yellow] {text}")  # noqa: E731
     refused: list[str] = []
+    if (alert or live) and not private_terms():
+        # Real money, and the owner's own list of names that must never be sent
+        # is not here (a pod without the trd-private-terms secret, SB-1910). The
+        # built-in rules still run; the message still goes.
+        warn(
+            "live message sent without the private-terms list (TRD_PRIVATE_TERMS / "
+            "~/.config/trd/private-terms.txt) — only the built-in privacy rules apply."
+        )
 
     def error(text: str) -> None:
         refused.append(text)
@@ -2660,7 +2736,7 @@ def engine_monitor(
             config = service.config()
             return result, rows, config.max_positions, config.exit_params, service.account().name
         finally:
-            service.conn.close()
+            _release_conn(service.conn)
 
     def note(result: ScanResult) -> None:
         """Newest first, and only things that actually happened."""
@@ -2748,7 +2824,7 @@ def engine_signals(
 ) -> None:
     """Signal history — everything the rules saw, taken or passed over."""
     _use_json(as_json)
-    service = _engine_service()
+    service = _engine_service_ro()
     try:
         rows = service.signal_rows(limit=limit, strategy=strategy)
     except TrdError as exc:
@@ -2783,7 +2859,7 @@ def engine_intents(
     answer resolves it. An open buy holds a slot and reserves its cash.
     """
     _use_json(as_json)
-    service = _engine_service()
+    service = _engine_service_ro()
     try:
         rows = service.intent_rows(status=status)
     except TrdError as exc:
@@ -2812,8 +2888,8 @@ def engine_positions(
     """Engine positions with live P&L and where the stops sit."""
     _use_json(as_json)
     try:
-        quotes = _prefetched_quotes(lambda s: s.quote_symbols())
-        service = _engine_service()
+        quotes = _prefetched_quotes(lambda s: s.quote_symbols(), read_only=True)
+        service = _engine_service_ro()
         rows = service.position_rows(open_only=not all_, quotes=quotes)
         max_positions = service.config().max_positions
     except TrdError as exc:
@@ -2842,7 +2918,7 @@ def engine_positions(
 def engine_report(as_json: JsonOpt = False) -> None:
     """Per-strategy scorecard over closed trades: win rate, avg win/loss, expectancy."""
     _use_json(as_json)
-    service = _engine_service()
+    service = _engine_service_ro()
     try:
         stats = service.report()
         by_hand = service.manual_close_count()
@@ -3005,7 +3081,7 @@ def engine_daily_report(
             continue
         service = None
         try:
-            service = EngineService(connect(db_path), YFinanceProvider())
+            service = EngineService(connect_read_only(db_path), YFinanceProvider())
             days.append(engine_day(service, name, on, window_days=window))
         except TrdError as exc:
             days.append(failed_engine(name, str(exc)))
@@ -3206,7 +3282,11 @@ def engine_outcomes(
     over it is arguing from measurement rather than from memory.
     """
     _use_json(as_json)
-    service = OutcomeService(connect(get_settings().db_path))
+    # Only a backfill writes; reading the stored measurements is read-only (SB-1910).
+    db_path = get_settings().db_path
+    service = OutcomeService(
+        connect(db_path) if backfill or recompute else connect_read_only(db_path)
+    )
     try:
         if backfill or recompute:
             with _spinner("Measuring trades and signals..."):
@@ -3679,7 +3759,7 @@ def engine_runs(
     else — 'the engine did nothing' and 'the engine never ran' look identical
     until you can see the cadence."""
     _use_json(as_json)
-    service = _engine_service()
+    service = _engine_service_ro()
     try:
         runs = service.run_rows(limit=limit, today=today)
     except TrdError as exc:
@@ -3705,7 +3785,7 @@ def engine_why(
     rule actually saw that day rather than what it would say about today.
     """
     _use_json(as_json)
-    service = _engine_service()
+    service = _engine_service_ro()
     try:
         why = service.explain(symbol)
     except TrdError as exc:
@@ -3727,7 +3807,7 @@ def engine_status(
     it answers even when the data provider is the thing that is broken."""
     _use_json(as_json)
     settings = get_settings()
-    service = _engine_service()
+    service = _engine_service_ro()
     try:
         status = service.status(db_path=str(settings.db_path))
     except TrdError as exc:
@@ -3777,7 +3857,9 @@ def engine_cash(
     if bridge is not None and no_bridge:
         _fail(TrdError("Give --bridge or --no-bridge, not both."))
         return
-    service = _engine_service()
+    # Showing the ledger only reads; any of the four flags writes the config.
+    writes = set_to is not None or off or bridge is not None or no_bridge
+    service = _engine_service() if writes else _engine_service_ro()
     try:
         if set_to is not None:
             service.set_capital(_parse_decimal(set_to, "capital"))
@@ -3880,7 +3962,9 @@ def engine_guard(
     shows the caps in force. Paper engines are refused.
     """
     _use_json(as_json)
-    service = _engine_service()
+    # No flags only shows the caps, which reads; any flag saves them.
+    writes = any(v is not None for v in (max_order, max_daily, max_positions, max_loss))
+    service = _engine_service() if writes else _engine_service_ro()
     try:
         guard = service.set_guard(
             max_order=_parse_decimal(max_order, "max-order") if max_order else None,
@@ -3919,7 +4003,8 @@ def engine_config(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     if ctx.invoked_subcommand is not None:
         return
     _use_json(as_json)
-    service = _config_service()
+    # Showing only reads (SB-1910); 'config set' keeps the writer.
+    service = EngineConfigService(_closed_with_command(connect_read_only(get_settings().db_path)))
     try:
         view = service.show()
     except TrdError as exc:
@@ -4127,7 +4212,7 @@ def engine_fills(
             console.print(renderable)
     if notify:
         label = label_from_env(live=True)
-        _send(fill_messages(result, label))
+        _send(fill_messages(result, label), live=True)
         alert = fill_alert_message(result, label)
         _send([alert] if alert else [], alert=True)
         if result.auto_halt:
@@ -4721,7 +4806,7 @@ def history(
             err_console.print(f"[red]error:[/red] --side must be buy or sell, not {side!r}")
             raise typer.Exit(code=1) from None
     settings = get_settings()
-    service = HistoryService(connect(settings.db_path))
+    service = HistoryService(connect_read_only(settings.db_path))
     try:
         result = service.history(
             days=None if all_time else days,
@@ -4827,7 +4912,8 @@ def engine_human(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     if ctx.invoked_subcommand is not None:
         return
     _use_json(as_json)
-    service = _human_service()
+    # Showing only reads (SB-1910); the subcommands keep the writer.
+    service = HumanService(connect_read_only(get_settings().db_path), YFinanceProvider())
     try:
         view = service.view()
     except TrdError as exc:
@@ -5206,10 +5292,11 @@ def _print_manual_close(result: ManualClose) -> None:
 @engine_app.command("rules")
 def engine_rules() -> None:
     """What every entry strategy looks for and how each exit rule works."""
-    service = _engine_service()
     params, timeframe = None, DAILY
-    with suppress(TrdError):  # rules are readable before the engine is configured
-        config = service.config()
+    # Readable with no engine configured, and with no database at all: the
+    # registries answer, and the config only tunes what they print.
+    with suppress(TrdError):
+        config = _engine_service_ro().config()
         params, timeframe = config.exit_params, config.timeframe
     console.print(engine_strategies_table(timeframe))
     console.print(engine_exits_table(params, timeframe))
@@ -5910,9 +5997,12 @@ def main() -> None:
     """Console entry point. Renders any TrdError that escapes a command (e.g. a
     database lock raised while opening the connection, before the command's own
     try/except) as a clean one-line error instead of a traceback."""
+    global _entry_args
+    _entry_args = sys.argv[1:]
     try:
         app()
     except TrdError as exc:
+        _name_command(exc)
         # argv only, never the flag a command sets: main() is the process
         # entrypoint, so argv is authoritative and cannot carry state from a
         # previous in-process invocation.

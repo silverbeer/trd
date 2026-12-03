@@ -342,7 +342,8 @@ class GuardService:
         reason = (
             f"loss stop: realized {realized:+,.2f} + unrealized {unrealized:+,.2f} = "
             f"{net:+,.2f}, at or past max-loss -${guard.max_loss:,.2f}. The engine halted "
-            f"itself at {at:%Y-%m-%d %H:%M}; 'trd engine resume' restarts it, and the next "
+            f"itself at {at:%Y-%m-%d %H:%M}; 'TRD_HOME=<live home> deploy/trd-pod.sh engine "
+            "resume' restarts it, and the next "
             "scan halts it again unless max-loss is raised"
         )
         self.halt(config, reason, at, cause=HaltCause.MAX_LOSS)

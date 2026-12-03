@@ -54,6 +54,12 @@ from trd.services.live_report import LivePosition, LiveReport
 from trd.services.review import EnginePack, ReviewResult
 from trd.services.sunday_prep import FuturesQuote, KeyLevel, SectorMove, SundayPrepBriefing
 
+# Every command these live messages ask the owner to run WRITES the live home,
+# and a write from the Mac races the scan pods: it runs in a pod (SB-1910).
+LIVE_POD = "TRD_HOME=<live home> deploy/trd-pod.sh"
+# Where a fill snapshot written by hand goes: the only directory the pod sees.
+LIVE_SNAPSHOT = "<live home>/runner-io/snapshot.json"
+
 
 def _money(value: float | Decimal | None) -> str:
     return f"{float(value):,.2f}" if value is not None else "—"
@@ -336,7 +342,7 @@ def _expired_exit(row: OrderIntentRow, label: str | None) -> str:
                 f"🚨 {_live_head(label)} manual close of {symbol} expired unapproved — "
                 f"{symbol} is still held",
                 f"{_order_terms(row.intent, symbol)} was never filled: {_lapse_cause(row.intent)}.",
-                f"Run 'trd engine close {symbol}' again in session.",
+                f"Run '{LIVE_POD} engine close {symbol}' again in session.",
             ]
         )
     return "\n".join(
@@ -346,7 +352,7 @@ def _expired_exit(row: OrderIntentRow, label: str | None) -> str:
             f"{_order_terms(row.intent, symbol)} was never filled: {_lapse_cause(row.intent)}.",
             f"Why it wanted out: {_h(row.intent.reason)}",
             "The next scan in session re-issues it. To get out now, sell in your broker "
-            "app, then ingest the fill ('trd engine fills').",
+            f"app, then ingest the fill ('{LIVE_POD} engine fills {LIVE_SNAPSHOT}').",
         ]
     )
 
@@ -362,7 +368,7 @@ def rejected_exit_message(ack: OutboxAck, label: str | None = None) -> str:
         return "\n".join(
             [
                 f"🚨 {_live_head(label)} manual close of {symbol} was REJECTED by the broker: "
-                f"{error} — run 'trd engine close {symbol}' again",
+                f"{error} — run '{LIVE_POD} engine close {symbol}' again",
                 f"{_order_terms(intent, symbol)} never reached the market; {symbol} is still held.",
             ]
         )
@@ -382,7 +388,7 @@ def exit_waiting_message(waiting: WaitingExit, minutes: int, label: str | None =
     if waiting.status == IntentStatus.AWAITING_APPROVAL:
         where = (
             "waiting on YOUR approval in the broker app. If no request shows there, "
-            "sell by hand and ingest the fill ('trd engine fills')"
+            f"sell by hand and ingest the fill ('{LIVE_POD} engine fills {LIVE_SNAPSHOT}')"
         )
     else:
         where = "not placed yet — check the live runner (~/Library/Logs/trd-live-runner.log)"
@@ -462,9 +468,9 @@ def halt_message(reason: str, label: str | None = None) -> str:
         [
             f"{_live_head(label)} HALTED — the loss stop tripped",
             reason,
-            "No buy intents until 'trd engine resume'. Exits are still decided and "
-            "recorded, but nothing is placed while halted except manual closes "
-            "('trd engine close').",
+            f"No buy intents until '{LIVE_POD} engine resume'. Exits are still decided "
+            "and recorded, but nothing is placed while halted except manual closes "
+            "('engine close').",
         ]
     )
 
@@ -1102,7 +1108,8 @@ def cash_alert_message(result: ScanResult, label: str | None = None) -> str | No
     if top.settles_on is not None:
         lines.append(
             f"{_lusd(top.settles_amount, signed=False)} settles {top.settles_on:%a %b %-d}; "
-            "the slot refills then. Adding capital ('trd engine cash --set') fills it sooner."
+            f"the slot refills then. Adding capital ('{LIVE_POD} engine cash --set') fills "
+            "it sooner."
         )
     else:
         lines.append("Nothing pending settlement — only more capital refills it.")
@@ -1928,6 +1935,7 @@ def human_brief_message(brief: HumanBrief) -> str:
     lines += [
         "",
         "<i>A screen, not a recommendation: measured, this rule has no edge over a random "
-        "name bought the same day. Nothing is ordered — to act: trd engine human buy SYM.</i>",
+        f"name bought the same day. Nothing is ordered — to act: {escape(LIVE_POD)} engine human "
+        "buy SYM.</i>",
     ]
     return "\n".join(lines)

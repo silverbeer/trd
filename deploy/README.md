@@ -15,6 +15,25 @@ Three launchd agents live here:
   **either** runner, including k3s: it only copies files, never opens the
   database, so it is not a second writer.
 
+`trd-pod.sh` is not an agent: it runs one trd command in a one-off k3s pod. A home
+`deploy-k3s.sh` has deployed carries `.k3s-owned`, and trd on this Mac refuses to
+open it read-write (SB-1910) — DuckDB's lock does not cross the share into the
+cluster VM. Reads still run here; writes go
+`TRD_HOME=~/.trd-live deploy/trd-pod.sh engine halt ...` (the home is required).
+The live runner (`live-runner.sh`) books fills, acks and halts that way, and
+`live-runner.sh install` pins `trd-pod.sh` beside it. That marker also means the
+launchd engine scan below is refused on a home k3s runs — one or the other.
+Procedure for a one-off host write (a restore): k3s/trd-engine/README.md,
+"Writing an engine home".
+
+## Handing a home back to the Mac
+
+To run an engine with the launchd agent again (or retire it): delete every CronJob
+that mounts its home (`kubectl --context rancher-desktop -n trd delete cronjob
+<name>-scan <name>-queue`, plus `trd-live-report` / `trd-human-brief` for the live
+home), stop the live runner if it is the live home, then `rm <home>/.k3s-owned`.
+Only after that is a write from this Mac safe — the marker is what refuses it.
+
 ---
 
 # Scheduled Sunday Prep (mac mini)

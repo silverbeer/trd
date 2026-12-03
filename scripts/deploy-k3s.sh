@@ -173,20 +173,33 @@ fi
 # reseeded whenever a command exited non-zero, which a momentarily locked
 # database also does — and `trd engine init` rewrites the config: it would reset
 # the universe to the default ten and, on a day engine, drop flat_at_minute,
-# leaving something that holds positions overnight. `--json` makes the two cases
-# distinguishable, since a busy database reports DatabaseBusyError.
-needs_seed() {
-    [[ -f "$ENGINE_HOME/trd.duckdb" ]] || return 0
-    local err
-    err=$(TRD_HOME="$ENGINE_HOME" trd engine status --json 2>/dev/null \
-          | grep -o '"error":"[^"]*"' || true)
-    [[ "$err" == '"error":"TrdError"' ]]
-}
+# leaving something that holds positions overnight.
+#
+# Read straight from the database, read-only (SB-1910): scripts/engine_mode.py
+# answers none / paper / live / busy / error whatever migrations the file is
+# behind, and never migrates a home the cluster writes. `trd engine status` can
+# do neither — on a database behind this build it can only refuse.
+ENGINE_MODE=$(uv run --quiet python scripts/engine_mode.py "$ENGINE_HOME/trd.duckdb" 2>/dev/null || echo error)
+case "$ENGINE_MODE" in
+    none|paper|live) ;;
+    busy) echo -e "${RED}✗ ${ENGINE_HOME}'s database is busy (a writer holds it) — retry.${NC}"; exit 1 ;;
+    *) echo -e "${RED}✗ could not read ${ENGINE_HOME}/trd.duckdb (${ENGINE_MODE}).${NC}"; exit 1 ;;
+esac
 
 if [[ "$LIVE_MODE" == true ]]; then
     # Refuse rather than seed (see the --live block above), and refuse a paper
     # home too: the CronJob would be named and labelled live while trading paper.
-    if needs_seed; then
+    # Checked from the database on every deploy — never taken from the marker.
+    if [[ "$ENGINE_MODE" == none && -e "$ENGINE_HOME/.k3s-owned" ]]; then
+        echo -e "${RED}✗ ${ENGINE_HOME} has no engine but is marked k3s-owned.${NC} This Mac must not"
+        echo "  write it. Create the engine in a pod:"
+        echo "    TRD_HOME=${ENGINE_HOME} deploy/trd-pod.sh init"
+        echo "    TRD_HOME=${ENGINE_HOME} deploy/trd-pod.sh engine init --live --account <real account> ..."
+        echo "  or hand the home back to this Mac first (deploy/README.md, \"Handing a home back\")"
+        echo "  and run the plain trd commands below."
+        exit 1
+    fi
+    if [[ "$ENGINE_MODE" == none ]]; then
         echo -e "${RED}✗ ${ENGINE_HOME} has no engine.${NC} Create it by hand first:"
         echo "    TRD_HOME=${ENGINE_HOME} trd init"
         echo "    TRD_HOME=${ENGINE_HOME} trd engine init --live --account <real account> \\"
@@ -194,12 +207,21 @@ if [[ "$LIVE_MODE" == true ]]; then
         echo "    TRD_HOME=${ENGINE_HOME} trd sync --full"
         exit 1
     fi
-    if ! TRD_HOME="$ENGINE_HOME" trd engine status --json 2>/dev/null | grep -q '"mode": *"live"'; then
-        echo -e "${RED}✗ ${ENGINE_HOME} is not a live engine${NC} (or its database is busy — retry)."
+    if [[ "$ENGINE_MODE" != live ]]; then
+        echo -e "${RED}✗ ${ENGINE_HOME} is not a live engine${NC} (mode: ${ENGINE_MODE})."
         exit 1
     fi
     echo -e "${GREEN}✅ Live engine configured${NC}"
-elif needs_seed; then
+elif [[ "$ENGINE_MODE" == live ]]; then
+    echo -e "${RED}✗ ${ENGINE_HOME} is a LIVE engine.${NC} Deploy it with --live, never as paper."
+    exit 1
+elif [[ "$ENGINE_MODE" == none ]]; then
+    if [[ -e "$ENGINE_HOME/.k3s-owned" ]]; then
+        echo -e "${RED}✗ ${ENGINE_HOME} has no engine but is marked k3s-owned.${NC} Seed it in a pod"
+        echo "  (TRD_HOME=${ENGINE_HOME} deploy/trd-pod.sh engine init ...), or hand it back to"
+        echo "  this Mac first (deploy/README.md, \"Handing a home back\")."
+        exit 1
+    fi
     echo -e "${YELLOW}🌱 Seeding the engine database at ${ENGINE_HOME}...${NC}"
     echo -e "${BLUE}   (a separate paper database — your real trd data is elsewhere)${NC}"
     TRD_HOME="$ENGINE_HOME" trd init
@@ -209,6 +231,21 @@ elif needs_seed; then
     echo -e "${GREEN}✅ Engine database ready${NC}"
 else
     echo -e "${GREEN}✅ Engine database already seeded${NC}"
+fi
+
+# The owner's private names a Telegram message must never carry. The pods'
+# privacy guard reads them from the trd-private-terms Secret (mounted optional
+# in every manifest), so a message sent from the cluster is held to the same
+# list as one sent from this Mac. Applied in every mode; contents never shown.
+PRIVATE_TERMS_FILE="${PRIVATE_TERMS_FILE:-$HOME/.config/trd/private-terms.txt}"
+if [[ -f "$PRIVATE_TERMS_FILE" ]]; then
+    kubectl apply -f k3s/trd-engine/namespace.yaml >/dev/null
+    kubectl create secret generic trd-private-terms -n "$NAMESPACE" \
+        --from-file=private-terms.txt="$PRIVATE_TERMS_FILE" --dry-run=client -o yaml \
+        | kubectl apply -f - >/dev/null
+    echo -e "${GREEN}✅ trd-private-terms Secret updated${NC} (from ${PRIVATE_TERMS_FILE}; contents not shown)"
+else
+    echo -e "${YELLOW}⚠ No ${PRIVATE_TERMS_FILE} — pods send with the built-in privacy rules only.${NC}"
 fi
 echo ""
 
@@ -469,6 +506,11 @@ kubectl apply -f k3s/trd-engine/namespace.yaml
 mkdir -p "$QUOTE_CACHE_DIR"
 render_manifest | kubectl apply -f -
 echo -e "${GREEN}✅ Applied${NC} (${ENGINE_NAME}-scan, hostPath → ${ENGINE_HOME}, quote cache → ${QUOTE_CACHE_DIR})"
+# From here on pods write this home, and DuckDB's lock does not cross the share
+# into the cluster VM: trd on this Mac refuses to open it read-write while the
+# marker is there (SB-1910). Writes go through deploy/trd-pod.sh.
+echo "${NAMESPACE}/${ENGINE_NAME}-scan" > "$ENGINE_HOME/.k3s-owned"
+echo -e "${GREEN}✅ Marked${NC} ${ENGINE_HOME}/.k3s-owned — host writes refused; use deploy/trd-pod.sh"
 
 # The queue drain, deployed with its engine because it is per-home: it applies
 # the commands typed in chat when the scan is not running, which is every hour
@@ -543,15 +585,19 @@ run_once() {
         {"name": "NO_COLOR", "value": "1"},
         {"name": "TRD_ENGINE_FORCE", "value": "1"},
         {"name": "TRD_ENGINE_LABEL", "value": "${ENGINE_LABEL}"},
-        {"name": "TRD_SCAN_NOTIFY", "value": "${SCAN_NOTIFY}"}
+        {"name": "TRD_SCAN_NOTIFY", "value": "${SCAN_NOTIFY}"},
+        {"name": "TRD_PRIVATE_TERMS", "value": "/etc/trd-private/private-terms.txt"}
       ],
       "envFrom": [{"secretRef": {"name": "trd-engine-telegram", "optional": true}}],
-      "volumeMounts": [{"name": "trd-home", "mountPath": "/data"}]
+      "volumeMounts": [
+        {"name": "trd-home", "mountPath": "/data"},
+        {"name": "private-terms", "mountPath": "/etc/trd-private", "readOnly": true}
+      ]
     }],
-    "volumes": [{
-      "name": "trd-home",
-      "hostPath": {"path": "${ENGINE_HOME}", "type": "Directory"}
-    }]
+    "volumes": [
+      {"name": "trd-home", "hostPath": {"path": "${ENGINE_HOME}", "type": "Directory"}},
+      {"name": "private-terms", "secret": {"secretName": "trd-private-terms", "optional": true}}
+    ]
   }
 }
 JSON
@@ -576,7 +622,10 @@ echo ""
 echo "  Run one scan right now:"
 echo "    ./scripts/deploy-k3s.sh --skip-build --test${MODE_FLAG}"
 echo ""
-echo "  Read the scorecard — easiest from the host, same database:"
+echo "  Read the scorecard — easiest from the host, same database (read-only):"
 echo "    TRD_HOME=${ENGINE_HOME} trd engine report"
 echo "    TRD_HOME=${ENGINE_HOME} trd engine positions"
+echo ""
+echo "  Anything that WRITES this home runs in a pod, never from the host:"
+echo "    TRD_HOME=${ENGINE_HOME} deploy/trd-pod.sh engine add SYMBOL"
 echo ""

@@ -1,3 +1,7 @@
+import shlex
+from pathlib import Path
+
+
 class TrdError(Exception):
     """Base for all trd domain errors. The CLI catches these and renders them cleanly."""
 
@@ -123,11 +127,15 @@ class SchemaBehindError(TrdError):
 
     def __init__(self, path: str, pending: list[str]) -> None:
         self.pending = pending
+        home = shlex.quote(str(Path(path).parent))
         super().__init__(
             f"The database at {path} is behind this build ({len(pending)} migration"
             f"{'' if len(pending) == 1 else 's'} pending: {', '.join(pending)}). "
-            "This command only reads, so it cannot update it. Run any ordinary trd "
-            "command against the same home once (e.g. 'trd engine status') and retry."
+            "This command only reads, so it cannot update it. Run a writing trd "
+            f"command against the same home once (e.g. 'TRD_HOME={home} trd account ls') "
+            "and retry. On a k3s-owned home (it has .k3s-owned) never migrate from here: "
+            "deploy this build to its engine (./scripts/deploy-k3s.sh with that engine's "
+            "flag) and its next scan migrates it."
         )
 
 
@@ -140,4 +148,43 @@ class MissingHomeError(TrdError):
             f"TRD_HOME points at {path}, which has no trd.duckdb. Check the path "
             "(a typo, or an unmounted or unsynced drive). Only 'trd init' or "
             "'trd restore' creates a home."
+        )
+
+
+class HostWriteRefusedError(TrdError):
+    """A read-write open of a home that k3s pods write, from outside the cluster
+    (SB-1910). DuckDB's file lock does not cross the Mac/VM share, so a host
+    writer and a pod writer both get the lock and rows are silently lost."""
+
+    def __init__(self, home: str, args: list[str] | None = None) -> None:
+        self.home = home
+        self.set_args(args)
+
+    def set_args(self, args: list[str] | None) -> None:
+        """Name the exact command to run in a pod. The CLI entry point fills in
+        its own arguments; anywhere else they are not known."""
+        shown = shlex.join(args) if args else "<the same trd arguments>"
+        home = shlex.quote(self.home)
+        self.args = (
+            f"{self.home} is written by k3s pods (it has a .k3s-owned marker), and a write "
+            "from this machine would race them: DuckDB's lock does not cross the share "
+            "into the cluster VM. Run it in a pod instead: "
+            f"TRD_HOME={home} deploy/trd-pod.sh {shown} . Read-only commands still work "
+            "here. To write from this machine anyway (a restore, a seed): suspend every "
+            "CronJob mounting the home, stop the live runner (launchctl bootout "
+            "gui/$(id -u)/io.silverbeer.trd.live-runner), then run with "
+            "TRD_ALLOW_HOST_WRITE=1. To hand the home back to this machine for good: "
+            "delete its CronJobs, then remove its .k3s-owned.",
+        )
+
+
+class HostWriteInProgressError(TrdError):
+    """A pod asked to write a home the Mac is writing under TRD_ALLOW_HOST_WRITE
+    (SB-1910): the same race, from the other side."""
+
+    def __init__(self, home: str) -> None:
+        super().__init__(
+            f"{home} is being written from the Mac (TRD_ALLOW_HOST_WRITE=1; marker "
+            ".host-write-in-progress), so this pod will not write it. Wait for that "
+            "command to finish; if none is running, remove the marker by hand."
         )

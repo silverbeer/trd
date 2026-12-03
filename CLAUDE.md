@@ -18,6 +18,18 @@ uv run ty check             # type checking
 trd init                              # create ~/.trd/trd.duckdb + 'main' account
                                       # only init/restore create a home: any other command
                                       # refuses an explicit TRD_HOME with no trd.duckdb (SB-1366)
+                                      # A home k3s pods write (.k3s-owned marker, written by
+                                      # deploy-k3s.sh) refuses a READ-WRITE open on the Mac:
+                                      # HostWriteRefusedError (SB-1910). Run writes in a pod:
+                                      # TRD_HOME=<home> deploy/trd-pod.sh <trd args> (the home is
+                                      # required, never defaulted; the CronJob comes from its
+                                      # marker). Read-only on the Mac: engine status/intents/
+                                      # positions/report/runs/signals/why/rules/outbox/nudge/
+                                      # reconcile/outcomes (no --backfill), cash/guard/config/
+                                      # human with no flags, history, equity, backup, and
+                                      # daily-report's homes. TRD_ALLOW_HOST_WRITE=1 only with
+                                      # every CronJob mounting the home suspended AND the live
+                                      # runner booted out (a restore, a seed)
 trd account add ira                   # one account per brokerage (--type simulation for paper)
 trd account ls
 trd account rename OLD NEW            # everything stays with it (all tables hold the id); the old
@@ -1062,6 +1074,45 @@ are correctness, not capacity: Telegram allows one `getUpdates` per bot token an
 a second with a permanent 409, which a RollingUpdate would cause on every deploy. It
 shares the engines' volumes but never opens a database — see the command-bot section of
 [k3s/trd-engine/README.md](k3s/trd-engine/README.md).
+
+**No host writer on a k3s-owned home (SB-1910).** The homes are hostPath shares from the
+Mac into Rancher Desktop's VM, and DuckDB's file lock does not cross that share: a writer
+on the Mac and one in a pod both get it, and rows are silently lost or the file corrupts
+(pod to pod the lock works). `deploy-k3s.sh` writes `.k3s-owned` (namespace/CronJob) into
+every engine home it deploys, and `connect()` (and `restore`, before it deletes anything)
+then refuses a read-write open outside a pod (`KUBERNETES_SERVICE_HOST` unset) unless
+`TRD_ALLOW_HOST_WRITE=1`. Read commands open read-only and keep working on the Mac.
+
+Writes go through `TRD_HOME=<home> deploy/trd-pod.sh <trd args>`: a one-off Job cloned from
+the CronJob the home's marker names (refused unless that Job mounts exactly that home at
+`/data`), context pinned to `rancher-desktop` (`TRD_KUBE_CONTEXT`), `trd <args>` as its
+command. stdout = the command's stdout, its stderr after, its exit code; 2 refused, 3 cluster
+unreachable, 124 deadline, 125 ran but output lost. A path argument (absolute, ./, ../, an
+existing file, or `--opt=PATH`) under the home becomes `/data/...`; an existing path elsewhere
+is refused; free text passes through. `TRD_POD_PASS_ENV` copies routing vars into the Job
+(names with TOKEN/SECRET/KEY/PASSWORD refused). The live runner books fills, acks and halts
+that way (snapshot in `~/.trd-live/runner-io/`): a real pod round trip before any broker
+call (rc 2 = trd-pod.sh refused, `pod_refused`; else `cluster_down`), alerted once and on
+recovery. A halt that did not land is retried first next pass and nothing is placed until it
+is recorded. An ack that did not land is queued (`acks-pending.tsv`, its intent never placed
+again) and retried first: while any is queued BUYS wait, SELLS still go once this pass's
+round trip worked and none of its writes failed; after 3 failed passes it moves to
+`acks-dead.tsv` with one alert naming the by-hand command; reminders every
+RH_REPEAT_HOURS. A pass spends at most `RH_POD_BUDGET_SECONDS` (600) in pods, then ends.
+The pass lock holds the runner's pid: stale only when that pid is gone or after 90 min.
+
+The override procedure: suspend every CronJob mounting the home, `launchctl bootout
+gui/$(id -u)/io.silverbeer.trd.live-runner`, run with `TRD_ALLOW_HOST_WRITE=1`. trd writes
+`.host-write-in-progress` (JSON pid/host/started_at) while that command runs — removed when
+it ends, on SIGTERM/SIGINT and at exit — and a pod's `connect()` and `trd-pod.sh` both refuse
+to write while it is there. A marker over 2 h old (`HOST_WRITE_MARKER_MAX_AGE`; a SIGKILL
+strands one) is stale: they warn on stderr, naming the file, and write anyway. Handing a home
+back to the Mac for good: delete its CronJobs, then remove `.k3s-owned`.
+
+Pods hold Telegram messages to the owner's private-terms list through the
+`trd-private-terms` Secret (deploy-k3s.sh creates it from `~/.config/trd/private-terms.txt`,
+mounted optional at `/etc/trd-private`, `TRD_PRIVATE_TERMS`); a live `--notify` without the
+list warns on stderr and still sends.
 
 The engine's DB (`~/.trd-engine`) is deliberately separate from the real one and never in
 iCloud: a k3s pod can't see a macOS FileProvider path, and iCloud resolves binary

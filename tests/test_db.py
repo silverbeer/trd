@@ -55,10 +55,12 @@ def test_read_only_refuses_a_database_behind_this_build(tmp_path: Path) -> None:
     db = tmp_path / "t.duckdb"
     newest = sorted(MIGRATIONS_DIR.glob("*.sql"))[-1].name
     _behind(db, newest)
-    with pytest.raises(SchemaBehindError, match="trd engine status") as caught:
+    with pytest.raises(SchemaBehindError, match="trd account ls") as caught:
         connect_read_only(db)
     assert caught.value.pending == [newest]
     assert "1 migration pending" in str(caught.value)
+    # A k3s-owned home is migrated by deploying the image, never from the Mac.
+    assert "./scripts/deploy-k3s.sh" in str(caught.value)
 
 
 def test_a_migration_only_a_newer_build_knows_is_not_pending(tmp_path: Path) -> None:

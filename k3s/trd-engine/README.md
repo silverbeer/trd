@@ -26,6 +26,63 @@ trades, so deploying to the wrong cluster is not a no-op. Then it:
    only**: outside the session a forced scan manages the book and ranks the universe but
    takes no entries, because a fill on a stale weekend quote sits unguarded until Monday.
 
+After applying, it writes `.k3s-owned` into the engine home (every engine it deploys —
+swing, day, swing20, live). From then on the cluster owns that database's writes; see
+[Writing an engine home](#writing-an-engine-home--in-a-pod-never-from-the-mac).
+
+### Writing an engine home — in a pod, never from the Mac
+
+The homes are hostPath shares from the Mac into Rancher Desktop's VM, and DuckDB's
+file lock does not cross that share. A writer on the Mac and a scan pod both get the
+lock, and rows are silently lost or the file corrupts (SB-1910). Pod to pod the lock
+works. So on a home carrying `.k3s-owned`, trd on the Mac refuses to open the database
+read-write (`HostWriteRefusedError`) — read-only commands (`engine status`, `intents`,
+`positions`, `report`, `runs`, `signals`, `why`, `outbox`, and `cash`/`guard`/`config`/
+`human` with no flags) still work and never migrate it.
+
+Anything that writes runs in a one-off pod cloned from the engine's scan CronJob:
+
+```bash
+TRD_HOME=~/.trd-live   deploy/trd-pod.sh engine halt --reason "pausing"
+TRD_HOME=~/.trd-engine deploy/trd-pod.sh engine add NVDA
+TRD_HOME=~/.trd-live TRD_POD_DRY_RUN=1 deploy/trd-pod.sh engine resume   # print the Job only
+```
+
+The home is required — never defaulted — and the CronJob to clone is the one its
+`.k3s-owned` names (`TRD_POD_CRONJOB` overrides). The Job is refused unless it mounts
+exactly that home at `/data`. kubectl runs against `rancher-desktop`
+(`TRD_KUBE_CONTEXT`), never the current context.
+
+stdout is the command's stdout (the `--json` document), its stderr follows, and the exit
+code is its own; 2 = refused, 3 = cluster unreachable, 124 = hit its deadline
+(`TRD_POD_TIMEOUT`, default 360 s; the Job is deleted), 125 = it ran but its output was
+lost. A path argument — absolute, `./`, `../`, an existing file, or `--opt=PATH` — under the
+home becomes `/data/...`; an existing path elsewhere is refused; anything else passes
+through untouched (so `--error "/v1/orders: 400"` is text, not a path). The pod starts in
+`/data` and waits up to 120 s for a scan holding the lock. `TRD_POD_PASS_ENV="A B"` copies
+those variables into the Job (alert routing); names containing TOKEN, SECRET, KEY or
+PASSWORD are refused — secrets come from the Secret.
+
+A restore, or a seed of a home that is already marked, needs the Mac to write:
+
+1. Suspend every CronJob that mounts the home (`kubectl --context rancher-desktop -n trd
+   patch cronjob <name> -p '{"spec":{"suspend":true}}'` — the scan, the queue, and the
+   report/review/live-report/brief jobs). `create job --from` ignores suspend, so:
+2. stop the live runner too: `launchctl bootout gui/$(id -u)/io.silverbeer.trd.live-runner`.
+3. Run the command with `TRD_ALLOW_HOST_WRITE=1`. trd marks the home
+   `.host-write-in-progress` while it runs; a pod refuses to write while it is there, and
+   so does `trd-pod.sh`. It is removed when the command ends (SIGTERM/SIGINT included) —
+   remove it by hand after a SIGKILL; past 2 hours pods warn and ignore it.
+4. Unsuspend, and `launchctl bootstrap gui/$(id -u)
+   ~/Library/LaunchAgents/io.silverbeer.trd.live-runner.plist`.
+
+To hand a home back to the Mac for good: delete its CronJobs, then `rm <home>/.k3s-owned`.
+
+Telegram from pods passes the same privacy guard as from the Mac: `deploy-k3s.sh` puts
+`~/.config/trd/private-terms.txt` into the `trd-private-terms` Secret (contents never
+printed), mounted optional and read-only at `/etc/trd-private` in every manifest that
+sends. Without it pods use the built-in rules only, and a live `--notify` warns.
+
 ### Running more than one engine
 
 `--day` deploys a second engine against `~/.trd-day`:
@@ -127,7 +184,9 @@ Three things it refuses, each on purpose:
   TRD_HOME=~/.trd-live trd engine guard                 # the hard caps it starts with
   ```
 - **A paper home.** A CronJob named and labelled live that trades paper is the one
-  mislabel that matters; the script checks `mode: live` in `trd engine status --json`.
+  mislabel that matters; every deploy reads `mode` from the database itself
+  (`scripts/engine_mode.py`, a read-only query that works whatever migrations the file
+  is behind). A paper deploy of a live home is refused the same way.
 - **`--test`.** A forced scan proves an image on paper; on real money it proves nothing
   `--test --swing20` does not, and an exit it fires is a real sell intent off an
   after-hours quote.
