@@ -133,6 +133,21 @@ class FakeProvider:
         return out
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_private_terms(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every test reads a synthetic private-terms list, never the owner's
+    ~/.config/trd/private-terms.txt. Without this a test's output depended on
+    the machine: a live --notify warns on stderr when no list is loaded, which
+    CI (no file) mixed into --json output the Mac (file present) never saw.
+    A test about the list itself sets TRD_PRIVATE_TERMS again, which wins."""
+    path = tmp_path_factory.getbasetemp() / "private-terms.txt"
+    if not path.exists():
+        path.write_text("zz-synthetic-private-term\n", encoding="utf-8")
+    monkeypatch.setenv("TRD_PRIVATE_TERMS", str(path))
+
+
 @pytest.fixture
 def provider() -> FakeProvider:
     fake = FakeProvider()
