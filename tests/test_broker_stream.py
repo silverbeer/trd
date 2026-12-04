@@ -327,3 +327,34 @@ def test_no_snapshot_from_a_failed_read_or_another_account(tmp_path: Path) -> No
         ],
     )
     assert rh.snapshot(rh.load(other), ACCT) is None
+
+
+# ------------------------------------------------------- after-hours limit (SB-1964)
+
+
+def test_a_limit_spec_passes_its_limit_and_session_and_a_market_one_sends_no_null():
+    limit = order_spec(
+        8,
+        type="limit",
+        quantity="9",
+        market_hours="extended_hours",
+        limit_price="2.98",
+    )
+    args = rh.args_for(limit, ACCT, "place")
+    assert args["limit_price"] == "2.98" and args["market_hours"] == "extended_hours"
+    market = rh.args_for(order_spec(limit_price=None), ACCT, "review")
+    assert "limit_price" not in market and "ref_id" not in market
+
+
+def test_a_review_at_another_limit_or_session_is_not_the_order_asked_for():
+    limit = order_spec(
+        8, type="limit", quantity="9", market_hours="extended_hours", limit_price="2.98"
+    )
+    asked = rh.args_for(limit, ACCT, "review")
+    assert rh._same_order(asked, limit, ACCT)
+    assert not rh._same_order({**asked, "limit_price": "3.10"}, limit, ACCT)
+    assert not rh._same_order({**asked, "market_hours": "regular_hours"}, limit, ACCT)
+    # A market spec still matches a call that leaves market_hours to its default.
+    market = order_spec()
+    call = {k: v for k, v in rh.args_for(market, ACCT, "review").items() if k != "market_hours"}
+    assert rh._same_order(call, market, ACCT)

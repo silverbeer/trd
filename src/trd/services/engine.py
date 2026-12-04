@@ -56,7 +56,6 @@ from trd.engine.temperature import market_temperature
 from trd.errors import ProviderError, TrdError
 from trd.learn import GLOSSARY
 from trd.models import (
-    EXPIRABLE_INTENT_STATUSES,
     LET_RUN_SKIPS,
     Account,
     AccountType,
@@ -83,7 +82,6 @@ from trd.models import (
     SizingMode,
     StrategyStat,
     TradeExplanation,
-    intent_expires_at,
     intent_expiry_cutoff,
     is_human,
 )
@@ -109,6 +107,7 @@ from trd.repos.engine import (
 )
 from trd.services.engine_config import rotation_active, rotation_refused
 from trd.services.guard import CapTally, GuardService, stuck_intents, waiting_exits
+from trd.services.off_hours import OrderTiming, in_session, order_timing
 from trd.services.rotation import (
     Holding,
     RotationSettings,
@@ -1397,21 +1396,29 @@ class EngineService:
         reason: str,
         rule: str,
         now: datetime,
+        timing: OrderTiming | None = None,
     ) -> OrderIntentRow:
         """A live exit, decided but not done: the SELL intent the outbox hands over.
-        Shared by the scan's exits and a manual close, so both ask the same way."""
+        Shared by the scan's exits and a manual close, so both ask the same way.
+        `timing` shapes a manual close written outside the session (SB-1964)."""
         intent = self.intents.insert(
             account_id=account.id,
             instrument_id=instrument.id,
             side=Side.SELL,
-            quantity=sold,
-            # What was seen when deciding — a reference, never a fill. The order is market.
+            quantity=timing.quantity if timing else sold,
+            # What was seen when deciding — a reference, never a fill. The order is
+            # market, or an after-hours limit when `timing` says so (SB-1964).
             ref_price=price,
             reason=reason,
             strategy=position.strategy,
             created_at=now,
             rule=rule,
             position_id=position.id,
+            not_before=timing.not_before if timing else None,
+            expires_at=timing.expires_at if timing else None,
+            order_type=timing.order_type if timing else None,
+            limit_price=timing.limit_price if timing else None,
+            market_hours=timing.market_hours if timing else None,
         )
         return OrderIntentRow(intent=intent, instrument=instrument)
 
@@ -2274,7 +2281,11 @@ class EngineService:
         )
 
     def close(
-        self, symbol: str, reason: str | None = None, at: datetime | None = None
+        self,
+        symbol: str,
+        reason: str | None = None,
+        at: datetime | None = None,
+        limit: Decimal | None = None,
     ) -> ManualClose:
         """Exit ONE open engine position by hand (SB-1741), all of what is left.
 
@@ -2315,6 +2326,8 @@ class EngineService:
         sold = position.remaining_quantity
 
         if not config.is_live:
+            if limit is not None:
+                raise TrdError("--limit is for a live engine: a paper close fills at the quote.")
             quote = self._quotes([instrument.symbol]).get(instrument.symbol)
             if quote is None:
                 raise TrdError(
@@ -2329,21 +2342,12 @@ class EngineService:
             )
             return ManualClose(symbol=instrument.symbol, mode=config.mode, fill=fill)
 
-        # An intent written after the close or on a weekend is stale the moment it
-        # exists: the sweep at the close (16:00, 13:00 on a half-day) would expire it
-        # before anything could place it.
-        if now.weekday() > 4:
-            raise TrdError(
-                "The market is closed for the weekend — a sell written now would lapse "
-                "before it could be placed. Run 'trd engine close' on the next weekday."
-            )
-        closes = intent_expires_at(now)
-        if now >= closes:
-            raise TrdError(
-                f"It is past the {closes:%H:%M} ET close — a sell written now would lapse "
-                "before it could be placed. Run 'trd engine close' on the next session, "
-                "before or during it."
-            )
+        # Outside the session (SB-1964) the broker executes only whole-share limit
+        # orders, and those only until the after-hours session ends: a whole number
+        # of shares goes out now as one, anything else is queued for the next open.
+        # The shape (and --limit) is checked here, before anything else can refuse;
+        # it is priced below, once the quote is in.
+        order_timing(now, Side.SELL, sold, Decimal(1), limit=limit)
 
         # An approval or a placement that lapsed at an earlier close must not be
         # mistaken for an exit still at the broker. Set aside here, expired below
@@ -2352,11 +2356,7 @@ class EngineService:
         open_here = [
             i for i, inst in self.intents.list_open(account.id) if inst.id == instrument.id
         ]
-        lapsed = {
-            i.id
-            for i in open_here
-            if i.status in EXPIRABLE_INTENT_STATUSES and i.created_at < cutoff
-        }
+        lapsed = {i.id for i in open_here if i.lapsed_at(now)}
         current = [i for i in open_here if i.id not in lapsed]
         buying = next((i for i in current if i.side == Side.BUY), None)
         if buying is not None:
@@ -2395,6 +2395,11 @@ class EngineService:
             price = quote.price if quote is not None else self.prices.latest_close(instrument.id)
             if price is None:
                 raise TrdError(f"No quote and no stored close for {instrument.symbol}.")
+        timing = (
+            order_timing(now, Side.SELL, sold, price, limit=limit)
+            if price is not None and not in_session(now)
+            else None
+        )
         warning = self._good_faith_warning(config, account, position, instrument, now.date())
         guard = self.guards.guard(config)
 
@@ -2413,7 +2418,7 @@ class EngineService:
         else:
             assert price is not None
             row = self._queue_exit(
-                account, position, instrument, sold, price, why, MANUAL_EXIT_RULE, now
+                account, position, instrument, sold, price, why, MANUAL_EXIT_RULE, now, timing
             )
         return ManualClose(
             symbol=instrument.symbol,

@@ -204,18 +204,67 @@ def test_live_close_refuses_a_second_manual_close(engine, conn, provider):
         engine.close("AAA", at=SOON)
 
 
+def test_live_close_after_the_bell_sends_whole_shares_as_an_after_hours_limit(
+    engine, conn, provider
+):
+    """SB-1964: 10 whole shares at 16:00 go out as an extended-hours limit order,
+    priced 0.5% under the quote and lapsing when the after-hours session ends."""
+    _live_holding(engine, conn, provider, "AAA")
+    result = engine.close("AAA", at=datetime(2024, 9, 16, 16, 0))
+    assert result.intent is not None
+    intent = result.intent.intent
+    assert intent.quantity == D("10") and intent.not_before is None
+    assert (intent.order_type, intent.market_hours) == ("limit", "extended_hours")
+    assert intent.limit_price == D("203.97")  # 205 x 0.995 = 203.975, rounded down
+    assert intent.lapses_at == datetime(2024, 9, 16, 20, 0)
+
+    outbox = OutboxService(conn).pending(datetime(2024, 9, 16, 16, 5))
+    (spec,) = outbox.orders
+    assert (spec.type, spec.market_hours, spec.limit_price, spec.quantity) == (
+        "limit",
+        "extended_hours",
+        "203.97",
+        "10",
+    )
+    # Still actionable at 19:59, swept after 20:00 — not at the 16:00 close.
+    assert OutboxService(conn).pending(datetime(2024, 9, 16, 19, 59)).orders
+    assert not OutboxService(conn).pending(datetime(2024, 9, 16, 20, 0)).orders
+
+
+def test_a_close_with_a_limit_uses_it(engine, conn, provider):
+    _live_holding(engine, conn, provider, "AAA")
+    result = engine.close("AAA", at=datetime(2024, 9, 16, 17, 0), limit=D("210.5"))
+    assert result.intent is not None and result.intent.intent.limit_price == D("210.50")
+
+
 @pytest.mark.parametrize(
     "at",
     [
-        datetime(2024, 9, 16, 16, 0),  # Monday, at the close
         datetime(2024, 9, 14, 10, 0),  # Saturday
+        datetime(2024, 9, 13, 20, 30),  # Friday, after the after-hours session
     ],
 )
-def test_live_close_refuses_when_the_order_would_lapse_unplaced(engine, conn, provider, at):
+def test_a_close_with_no_session_left_is_queued_for_the_open(engine, conn, provider, at):
     _live_holding(engine, conn, provider, "AAA")
-    with pytest.raises(TrdError, match="lapse"):
-        engine.close("AAA", at=at)
-    assert _open_intents(conn, engine) == []
+    result = engine.close("AAA", at=at)
+    assert result.intent is not None
+    intent = result.intent.intent
+    assert intent.not_before == datetime(2024, 9, 16, 9, 30) and intent.order_type is None
+    assert intent.lapses_at == datetime(2024, 9, 16, 16, 0)
+
+    # Listed as queued, never placed, until the open; then an ordinary market order.
+    before = OutboxService(conn).pending(datetime(2024, 9, 16, 9, 29))
+    assert before.orders == [] and [q.intent_id for q in before.queued] == [intent.id]
+    (spec,) = OutboxService(conn).pending(datetime(2024, 9, 16, 9, 31)).orders
+    assert (spec.type, spec.market_hours, spec.limit_price) == ("market", "regular_hours", None)
+    # Not swept overnight by the session rule.
+    assert intent.id in [i.id for i in _open_intents(conn, engine)]
+    assert (
+        OrderIntentRepo(conn).expire_before(
+            engine.account().id, datetime(2024, 9, 15, 0, 0), datetime(2024, 9, 15, 12, 0)
+        )
+        == []
+    )
 
 
 def test_live_close_before_the_open_is_allowed(engine, conn, provider):
@@ -276,7 +325,8 @@ def test_cli_close_live_with_rm_json(cli_env: FakeProvider, monkeypatch):
 
     human = runner.invoke(app, ["engine", "close", "BBB", "--reason", "done with it"])
     assert human.exit_code == 0, human.output
-    assert "Queued" in human.output and "approve it in your broker app" in human.output
+    said = " ".join(human.output.split())
+    assert "Queued" in said and "approve it in your broker app" in said
 
     out = runner.invoke(app, ["engine", "close", "AAA", "--rm", "--json"])
     assert out.exit_code == 0, out.output
@@ -342,21 +392,26 @@ def test_a_refused_live_close_writes_nothing_and_never_quotes(engine, conn, prov
 
 @pytest.mark.parametrize(
     "at",
-    [datetime(2024, 9, 14, 10, 0), datetime(2024, 9, 16, 16, 0)],  # Saturday; the bell
+    [datetime(2024, 9, 14, 10, 0), datetime(2024, 9, 16, 21, 0)],  # Saturday; past 20:00
 )
-def test_a_lapse_refusal_never_quotes(engine, conn, provider, monkeypatch, at):
+def test_a_limit_with_no_after_hours_session_refuses_before_quoting(
+    engine, conn, provider, monkeypatch, at
+):
     _live_holding(engine, conn, provider, "AAA")
     _no_network(engine, monkeypatch)
-    with pytest.raises(TrdError, match="lapse"):
-        engine.close("AAA", at=at)
+    with pytest.raises(TrdError, match="after-hours session"):
+        engine.close("AAA", at=at, limit=D("200"))
+    assert _open_intents(conn, engine) == []
 
 
-def test_a_close_after_an_early_close_is_refused(engine, conn, provider, monkeypatch):
-    """13:05 on the day after Thanksgiving is past the 13:00 bell (SB-1775)."""
+def test_after_an_early_close_the_after_hours_session_ends_at_five(engine, conn, provider):
+    """13:05 on the day after Thanksgiving is past the 13:00 bell (SB-1775), and
+    inside the after-hours session, which ends at 17:00 that day (SB-1964)."""
     _live_holding(engine, conn, provider, "AAA")
-    _no_network(engine, monkeypatch)
-    with pytest.raises(TrdError, match="past the 13:00 ET close"):
-        engine.close("AAA", at=datetime(2026, 11, 27, 13, 5))
+    result = engine.close("AAA", at=datetime(2026, 11, 27, 13, 5))
+    assert result.intent is not None
+    assert result.intent.intent.order_type == "limit"
+    assert result.intent.intent.lapses_at == datetime(2026, 11, 27, 17, 0)
 
 
 def test_no_price_refuses_before_any_write(engine, conn, provider, monkeypatch):

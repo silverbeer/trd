@@ -40,7 +40,6 @@ from trd.models import (
     Quote,
     Side,
     WaitingExit,
-    intent_expiry_cutoff,
     is_human,
 )
 from trd.repos import PriceRepo
@@ -125,14 +124,13 @@ def stuck_intents(intents: list[OrderIntent], now: datetime) -> int:
     Both mean the loop between trd and the broker has stopped turning.
     """
     submitted_before = _sessions_back(now.date(), STUCK_SUBMITTED_SESSIONS - 1)
-    lapsed_before = intent_expiry_cutoff(now)
     count = 0
     for intent in intents:
         if intent.status == IntentStatus.SUBMITTED:
             placed = intent.submitted_at or intent.created_at
             if placed.date() < submitted_before:
                 count += 1
-        elif intent.status == IntentStatus.AWAITING_APPROVAL and intent.created_at < lapsed_before:
+        elif intent.status == IntentStatus.AWAITING_APPROVAL and intent.lapsed_at(now):
             count += 1
     return count
 
@@ -151,7 +149,9 @@ def waiting_exits(rows: list[tuple[OrderIntent, Instrument]]) -> list[WaitingExi
             symbol=instrument.symbol,
             rule=intent.rule,
             status=intent.status,
-            since=intent.submitted_at or intent.created_at,
+            # A queued order (SB-1964) waits from the open it was queued for.
+            since=intent.submitted_at or intent.starts_at,
+            lapses_at=intent.lapses_at,
             ref_price=intent.ref_price,
             reason=intent.reason,
         )

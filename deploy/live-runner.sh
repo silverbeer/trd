@@ -106,10 +106,13 @@ LOCK="$RH_STATE_DIR/live-runner.lock"
 
 # No live engine yet: nothing to drain, nothing to say.
 [[ -f "$TRD_LIVE_HOME/trd.duckdb" ]] || exit 0
-# The session plus a quarter hour: fills land and approvals expire at 16:00,
-# and the ingest after the bell is what sweeps the day's leftovers.
-# RH_FORCE=1 skips the window — for testing against a throwaway home only.
-[[ "${RH_FORCE:-0}" == 1 ]] || rh_window 0930 1615 || exit 0
+# The session and the broker's after-hours session, plus a quarter hour: fills
+# land and approvals expire at 16:00, an after-hours limit order (SB-1964) is
+# placed and fills until 20:00, and the ingest after it sweeps the leftovers.
+# After hours a pass with nothing to place and nothing at the broker is idle
+# (two local reads); an order queued for the open is not in the outbox until
+# 09:30. RH_FORCE=1 skips the window — for testing against a throwaway home only.
+[[ "${RH_FORCE:-0}" == 1 ]] || rh_window 0930 2015 || exit 0
 
 # A pass can run long (pod writes wait on the scan's lock), so age alone cannot
 # say a lock is abandoned: it is stale when its pid is gone, or past
@@ -470,7 +473,7 @@ Nothing was placed. Check, then: TRD_HOME=$TRD_LIVE_HOME deploy/trd-pod.sh engin
         fi
         fail error "unexpected call in review — halted"
     fi
-    # Blocked specs stay pending and lapse at 16:00 on their own; the person is
+    # Blocked specs stay pending and lapse at their expiry on their own; the person is
     # told once per intent, not every ten minutes.
     py '
 import json, sys, os
@@ -489,7 +492,7 @@ print("%s %s %s sh (intent %s) — %s" % (b["side"].upper(), b["symbol"], b["qua
 ' "$line")
         rh_alert "💵 LIVE: NOT placed — the broker's review flagged it
 $MSG
-It stays in the outbox and lapses at 16:00. Nothing for you to approve."
+It stays in the outbox and lapses at its expiry. Nothing for you to approve."
         rh_log "blocked: $MSG"
     done
 

@@ -76,6 +76,8 @@ from trd.cli.render import (
     lots_summary,
     lots_table,
     movers_table,
+    order_shape,
+    order_timing_line,
     outbox_renderables,
     outcome_summary_renderables,
     outcome_trades_table,
@@ -110,7 +112,6 @@ from trd.models import (
     IncomeKind,
     Side,
     SizingMode,
-    intent_expires_at,
 )
 from trd.models.alloc import AllocTarget, CashFlowKind, CashYield
 from trd.notify import alert_notifier_from_env, label_from_env, scan_alert_messages, scan_messages
@@ -5095,6 +5096,11 @@ def engine_human_set(
         console.print(renderable)
 
 
+def _limit(value: float | None) -> Decimal | None:
+    """--limit as money: parsed from its text, never through binary float."""
+    return Decimal(str(value)) if value is not None else None
+
+
 @human_app.command("buy")
 def engine_human_buy(
     symbol: Annotated[str, typer.Argument(help="The name you want in a human slot.")],
@@ -5104,17 +5110,28 @@ def engine_human_buy(
     notify: Annotated[
         bool, typer.Option("--notify", help="The order to the private alert chat.")
     ] = False,
+    limit: Annotated[
+        float | None,
+        typer.Option(
+            "--limit",
+            help="After hours only (close to 20:00 ET): the limit price for a whole-share "
+            "order. Default: the quote +/- 0.5%.",
+        ),
+    ] = None,
     as_json: JsonOpt = False,
 ) -> None:
     """Buy SYMBOL into a human slot: a buy order sized to one slot, with the
     engine's own stop and target. The live runner places it and you approve it in
-    your broker app; from the fill on the engine manages the exit. Session hours
-    only. Refused when the slots are full, human cash is short, the sleeve is
-    halted, or the name is already held or in flight."""
+    your broker app; from the fill on the engine manages the exit.
+
+    After the close the broker takes only whole-share limit orders, until 20:00
+    ET: when one share fits the slot it goes out as one; otherwise the fractional
+    buy is queued for the next 09:30 open. Refused when the slots are full, human
+    cash is short, the sleeve is halted, or the name is already held or in flight."""
     _use_json(as_json)
     service = _human_service()
     try:
-        result = service.buy(symbol, datetime.now(), note=note)
+        result = service.buy(symbol, datetime.now(), note=note, limit=_limit(limit))
     except TrdError as exc:
         _fail(exc)
         return
@@ -5198,6 +5215,14 @@ def engine_close(
             help="Paper: the close to the channel. Live: the sell to the private alert chat.",
         ),
     ] = False,
+    limit: Annotated[
+        float | None,
+        typer.Option(
+            "--limit",
+            help="After hours only (close to 20:00 ET): the limit price for a whole-share "
+            "order. Default: the quote +/- 0.5%.",
+        ),
+    ] = None,
     as_json: JsonOpt = False,
 ) -> None:
     """Exit ONE engine position by hand — all of what is left.
@@ -5208,7 +5233,11 @@ def engine_close(
     while the engine is halted. A pending exit the engine already decided for the
     whole position is adopted — relabelled manual, same order — never doubled; one
     already at the broker refuses the close. Run it INSTEAD of selling in the
-    broker app, never after. Manual closes are left out of the per-strategy
+    broker app, never after.
+
+    Live, after the close: a whole number of shares goes out as an after-hours
+    limit order until 20:00 ET; a fraction (or any time after that) is queued for
+    the next 09:30 open as a market order. Manual closes are left out of the per-strategy
     scorecards. 'trd learn manual-close'.
     """
     _use_json(as_json)
@@ -5216,7 +5245,7 @@ def engine_close(
     try:
         try:
             config = service.config()
-            result = service.close(symbol, reason=reason)
+            result = service.close(symbol, reason=reason, limit=_limit(limit))
         except TrdError as exc:
             _fail(exc)
             return
@@ -5260,7 +5289,7 @@ def _print_manual_close(result: ManualClose) -> None:
         console.print(
             f"{verb} [bold]SELL {result.symbol} {intent.quantity.normalize():f}[/bold] sh "
             f"(~{fmt_money(intent.notional)} @ {fmt_money(intent.ref_price)}, a reference — "
-            f"the order is market) as intent #{intent.id}, rule manual."
+            f"{order_shape(intent)}) as intent #{intent.id}, rule manual."
         )
         if result.adopted is not None:
             rule = rich_escape(result.adopted_rule or "exit")
@@ -5269,12 +5298,9 @@ def _print_manual_close(result: ManualClose) -> None:
                 "same intent, same order, so nothing is doubled if the runner already "
                 "placed it."
             )
+        console.print(order_timing_line(intent))
         console.print(
-            "Nothing is sold yet. The live runner places it (pre-market: at the open); "
-            "then [bold]approve it in your broker app[/bold]. It expires at "
-            f"{intent_expires_at(intent.created_at):%H:%M} ET today — "
-            f"if it is not approved by then, run 'trd engine close {result.symbol}' again "
-            "in the next session."
+            f"[dim]Not approved by then: run 'trd engine close {result.symbol}' again.[/dim]"
         )
         if result.halted:
             console.print(

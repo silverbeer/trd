@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel, computed_field
@@ -295,6 +295,26 @@ def intent_expires_at(created_at: datetime) -> datetime:
     return datetime.combine(created_at.date(), session_close(created_at.date()))
 
 
+# Order shapes an intent may carry besides the default market order in the
+# regular session (SB-1964). The broker executes only limit orders outside it, for
+# whole shares only.
+ORDER_LIMIT = "limit"
+EXTENDED_HOURS = "extended_hours"
+
+# How far a default after-hours limit sits from the quote it was priced off: a
+# buy at most this much above it, a sell at least this much below. Thin
+# after-hours books move; the limit is a cap, so a better price still fills at
+# that price and a worse one does not fill at all and lapses at the session's end.
+AFTER_HOURS_LIMIT_BAND_PCT = Decimal("0.5")
+
+
+def price_tick(price: Decimal, rounding: str = ROUND_HALF_UP) -> Decimal:
+    """A limit price at the increment US equities quote in: a cent from $1 up,
+    a hundredth of a cent below (SEC Rule 612)."""
+    quantum = Decimal("0.01") if price >= 1 else Decimal("0.0001")
+    return price.quantize(quantum, rounding=rounding)
+
+
 def intent_is_late(created_at: datetime) -> bool:
     """Written so close to the close that an approval may not be given in time."""
     late_from = session_close_minute(created_at.date()) - INTENT_LATE_LEAD_MINUTES
@@ -340,11 +360,52 @@ class OrderIntent(BaseModel):
     filled_quantity: Decimal | None = None
     fill_price: Decimal | None = None
     fees: Decimal | None = None
+    # Timing and order shape for an order decided outside the session (SB-1964,
+    # migration 038). All None on a scan's intent: actionable at once, a market
+    # order in regular hours, lapsing at the close of the session it was written in.
+    not_before: datetime | None = None  # queued: not handed over before this
+    expires_at: datetime | None = None  # lapses at this instant, not at the close
+    order_type: str | None = None  # None = market; ORDER_LIMIT
+    limit_price: Decimal | None = None
+    market_hours: str | None = None  # None = regular hours; EXTENDED_HOURS
 
     @computed_field  # type: ignore[prop-decorator]
     @property
     def is_open(self) -> bool:
         return self.status in OPEN_INTENT_STATUSES
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def starts_at(self) -> datetime:
+        """When the intent becomes actionable: its `not_before` when queued for
+        a later session, else the moment it was written. Its session, staleness
+        and the wait on an exit are all measured from here."""
+        return self.not_before or self.created_at
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def lapses_at(self) -> datetime:
+        """When an unplaced or unapproved intent stops being actionable: its own
+        `expires_at` (an after-hours limit order: the end of that session), else
+        the close of the session it starts in."""
+        return self.expires_at or intent_expires_at(self.starts_at)
+
+    def queued_at(self, now: datetime) -> bool:
+        """Waiting for a later session: not to be handed to the broker yet."""
+        return self.not_before is not None and now < self.not_before
+
+    def lapsed_at(self, now: datetime) -> bool:
+        """Expirable and past its lapse at `now` — what the sweep expires.
+
+        An intent with its own `expires_at` lapses at that instant. Every other
+        one by the session rule (`intent_expiry_cutoff`), measured from
+        `starts_at`, so an intent queued for tomorrow's open is not swept tonight.
+        """
+        if self.status not in EXPIRABLE_INTENT_STATUSES:
+            return False
+        if self.expires_at is not None:
+            return now >= self.expires_at
+        return self.starts_at < intent_expiry_cutoff(now)
 
 
 class OrderIntentRow(BaseModel):
@@ -371,6 +432,8 @@ class WaitingExit(BaseModel):
     since: datetime
     ref_price: Decimal
     reason: str
+    # When it lapses unplaced: the session close, or an after-hours order's own end.
+    lapses_at: datetime | None = None
 
 
 class HaltCause(StrEnum):

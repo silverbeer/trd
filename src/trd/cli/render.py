@@ -25,6 +25,7 @@ from trd.models import (
     HaltCause,
     Instrument,
     LotPosition,
+    OrderIntent,
     OrderIntentRow,
     Outbox,
     Position,
@@ -2746,6 +2747,7 @@ def outbox_renderables(outbox: Outbox) -> list[RenderableType]:
         ]
         if outbox.orders:
             halted.append(outbox_table(outbox))
+        halted.extend(_queued_table(outbox))
         return halted
     out: list[RenderableType] = []
     if outbox.orders:
@@ -2772,7 +2774,32 @@ def outbox_renderables(outbox: Outbox) -> list[RenderableType]:
                 held.reason,
             )
         out.append(table)
+    out.extend(_queued_table(outbox))
     return out
+
+
+def _queued_table(outbox: Outbox) -> list[RenderableType]:
+    """Orders queued for a session that has not opened (SB-1964): not placed yet,
+    but they will be — an empty outbox must not read as nothing to come."""
+    if not outbox.queued:
+        return []
+    table = Table(title="Queued for the open — placed then", title_justify="left")
+    table.add_column("ID", justify="right", style="dim")
+    table.add_column("Side")
+    table.add_column("Symbol", style="bold")
+    table.add_column("Qty", justify="right")
+    table.add_column("Notional", justify="right")
+    table.add_column("From", style="cyan")
+    for order in outbox.queued:
+        table.add_row(
+            str(order.intent_id),
+            order.side.value,
+            order.symbol,
+            order.quantity,
+            fmt_money(order.notional),
+            f"{order.not_before:%a %b %-d %H:%M}" if order.not_before else "—",
+        )
+    return [table]
 
 
 def _fmt_qty_signed(value: Decimal | None) -> str:
@@ -4518,18 +4545,51 @@ def human_renderables(view: HumanView) -> list[RenderableType]:
     return out
 
 
+def order_shape(intent: OrderIntent) -> str:
+    """What kind of order an intent is, for the line that states it (SB-1964)."""
+    if intent.limit_price is not None:
+        return f"an after-hours LIMIT order at {fmt_money(intent.limit_price)}, whole shares"
+    return "the order is market"
+
+
+def order_timing_line(intent: OrderIntent) -> str:
+    """When the runner places an intent and when it lapses (SB-1964)."""
+    if intent.limit_price is not None:
+        return (
+            "Nothing is traded yet. The live runner places it on its next pass; then "
+            "[bold]approve it in your broker app[/bold]. Unfilled by "
+            f"{intent.lapses_at:%H:%M} ET it lapses. After hours the book is thin and "
+            "nothing watches the stop until the 09:30 scan."
+        )
+    if intent.not_before is not None:
+        when = f"{intent.not_before:%a %b %-d %H:%M}"
+        lapses = f"{intent.lapses_at:%H:%M}"
+        return (
+            f"Queued for the open: the live runner places it at {when} ET as a market "
+            "order (fractional shares trade in the regular session only). "
+            "[bold]Approve it in your broker app[/bold] then. "
+            f"It lapses at {lapses} ET that day; the open may differ from the price seen now."
+        )
+    return (
+        "Nothing is traded yet. The live runner places it on its next pass; then "
+        "[bold]approve it in your broker app[/bold]. It expires at "
+        f"{intent.lapses_at:%H:%M} ET today."
+    )
+
+
 def human_buy_lines(result: HumanBuy) -> list[str]:
     intent = result.intent.intent
     lines = [
         f"Queued [bold]BUY {result.symbol} {intent.quantity.normalize():f}[/bold] sh "
-        f"(~{fmt_money(intent.notional)} @ {fmt_money(intent.ref_price)}, a reference — the "
-        f"order is market) as intent #{intent.id}, human slot.",
+        f"(~{fmt_money(intent.notional)} @ {fmt_money(intent.ref_price)}, a reference — "
+        f"{order_shape(intent)}) as intent #{intent.id}, human slot.",
         f"Plan: stop {fmt_money(intent.stop_price)} · target {fmt_money(intent.target_price)} — "
-        "the engine manages the exit from the fill on.",
-        "Nothing is bought yet. The live runner places it on its next pass; then "
-        "[bold]approve it in your broker app[/bold]. Unplaced after 30 minutes it goes "
-        "stale and is withheld.",
+        "the engine manages the exit from the fill on (stop and target re-derived from it).",
+        order_timing_line(intent),
     ]
+    lines.append(
+        "[dim]Unplaced 30 minutes after it becomes actionable it goes stale and is withheld.[/dim]"
+    )
     if result.atr_sessions < ATR_PERIOD:
         lines.append(
             f"[yellow]Young listing: the stop is sized off ATR over {result.atr_sessions} "

@@ -211,15 +211,74 @@ def test_an_established_name_keeps_the_full_atr(engine, human, conn, provider):
     assert human.buy("AAA", MONDAY).atr_sessions == 14
 
 
-def test_a_human_buy_is_refused_outside_the_session(engine, human, conn, provider):
+def test_an_after_hours_buy_goes_out_as_a_whole_share_limit(engine, human, conn, provider):
+    """SB-1964: after the bell the broker takes only whole-share limit orders, to
+    20:00. One slot (5,000) buys as many whole shares as its limit pays for."""
     _sleeve(engine, human, conn, provider, "AAA")
-    for when in (
-        MONDAY.replace(hour=9, minute=0),  # pre-market
-        MONDAY.replace(hour=16, minute=0),  # the close
-        MONDAY - timedelta(days=1),  # Sunday
-    ):
-        with pytest.raises(TrdError, match="during the session"):
-            human.buy("AAA", when)
+    at = MONDAY.replace(hour=16, minute=30)
+    result = human.buy("AAA", at)
+    intent = result.intent.intent
+    assert result.window == "after_hours"
+    assert (intent.order_type, intent.market_hours) == ("limit", "extended_hours")
+    assert intent.limit_price is not None and intent.limit_price > intent.ref_price
+    assert intent.quantity == intent.quantity.to_integral_value() >= 1
+    assert intent.quantity * intent.limit_price <= HUMAN_CAPITAL / 2
+    assert intent.lapses_at == MONDAY.replace(hour=20, minute=0)
+    (spec,) = OutboxService(conn).pending(at).orders
+    assert spec.type == "limit" and spec.quantity == f"{intent.quantity:f}".split(".")[0]
+
+
+def test_a_buy_one_share_of_which_will_not_fit_is_queued_for_the_open(
+    engine, human, conn, provider
+):
+    _sleeve(engine, human, conn, provider, "AAA")
+    provider.add_symbol("AAA", price="9000")  # one share > one 5,000 slot
+    result = human.buy("AAA", MONDAY.replace(hour=16, minute=30))
+    intent = result.intent.intent
+    tuesday_open = (MONDAY + timedelta(days=1)).replace(hour=9, minute=30)
+    assert result.window == "queued" and intent.order_type is None
+    assert intent.not_before == tuesday_open and intent.quantity < 1
+
+    outbox = OutboxService(conn)
+    assert outbox.pending(tuesday_open - timedelta(minutes=1)).orders == []
+    (spec,) = outbox.pending(tuesday_open + timedelta(minutes=1)).orders
+    assert spec.type == "market" and spec.market_hours == "regular_hours"
+    # The staleness rule runs from the open it was queued for.
+    late = outbox.pending(tuesday_open + timedelta(minutes=31))
+    assert late.orders == [] and "not placed by 10:00" in late.withheld[0].reason
+
+
+def test_a_limit_buy_reserves_its_limit_and_a_lapsed_one_frees_its_slot(
+    engine, human, conn, provider
+):
+    """Review findings (SB-1964): the cash held is what the limit can spend, and
+    an after-hours buy that lapsed at 20:00 with no scan to sweep it does not
+    hold the name against a buy queued for the open."""
+    _sleeve(engine, human, conn, provider, "AAA")
+    first = human.buy("AAA", MONDAY.replace(hour=17)).intent.intent
+    assert first.limit_price is not None
+    assert first.notional == first.quantity * first.limit_price
+
+    again = human.buy("AAA", MONDAY.replace(hour=20, minute=30))
+    assert again.window == "queued"
+    swept = OrderIntentRepo(conn).get(first.id)
+    assert swept is not None and swept.status == IntentStatus.EXPIRED
+
+
+def test_a_weekend_buy_is_queued_for_monday(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    result = human.buy("AAA", MONDAY - timedelta(days=1))  # Sunday
+    assert result.window == "queued"
+    assert result.intent.intent.not_before == MONDAY.replace(hour=9, minute=30)
+
+
+def test_an_after_hours_limit_that_buys_no_whole_share_is_refused(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    with pytest.raises(TrdError, match="whole shares"):
+        human.buy("AAA", MONDAY.replace(hour=17), limit=D("6000"))
+    with pytest.raises(TrdError, match="after the close"):
+        human.buy("AAA", MONDAY, limit=D("100"))  # in session: market only
+    assert OrderIntentRepo(conn).list_open(engine.account().id) == []
 
 
 def test_a_human_buy_is_refused_when_the_slots_are_full(engine, human, conn, provider):
@@ -399,7 +458,7 @@ def test_backup_round_trips_the_sleeve_and_let_run(tmp_path: Path, engine, human
     human.set(MONDAY, bridge=D("250"))
 
     data = export_data(conn)
-    assert data["version"] == 13
+    assert data["version"] == 14
     fresh = connect(tmp_path / "fresh.duckdb")
     restore_data(fresh, data)
 
@@ -413,6 +472,30 @@ def test_backup_round_trips_the_sleeve_and_let_run(tmp_path: Path, engine, human
     b = restored.human_cash(FILLED.date())
     assert a is not None and b is not None and a.settled == b.settled
     assert TransactionRepo(fresh).list_chronological(restored.account().id)
+
+
+def test_backup_round_trips_queued_and_after_hours_orders(
+    tmp_path: Path, engine, human, conn, provider
+):
+    """v14 (SB-1964): the timing and shape of an order survive a restore, so a
+    queued buy is still queued and a limit is still a limit."""
+    _sleeve(engine, human, conn, provider, "AAA", "BBB")
+    provider.add_symbol("BBB", price="9000")
+    limit = human.buy("AAA", MONDAY.replace(hour=16, minute=30)).intent.intent
+    queued = human.buy("BBB", MONDAY.replace(hour=16, minute=31)).intent.intent
+
+    data = json.loads(json.dumps(export_data(conn), default=str))
+    fresh = connect(tmp_path / "fresh.duckdb")
+    restore_data(fresh, data)
+    back = {i.ref_id: i for i, _ in OrderIntentRepo(fresh).list_open(engine.account().id)}
+    for before in (limit, queued):
+        after = back[before.ref_id]
+        assert (after.not_before, after.expires_at, after.order_type) == (
+            before.not_before,
+            before.expires_at,
+            before.order_type,
+        )
+        assert (after.limit_price, after.market_hours) == (before.limit_price, before.market_hours)
 
 
 # -------------------------------------------------------------------------- cli

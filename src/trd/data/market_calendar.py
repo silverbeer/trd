@@ -23,7 +23,7 @@ All times are US Eastern. `events_for_week` merges the first three for a date wi
 works to on a given day (SB-1775).
 """
 
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from pydantic import BaseModel
 
@@ -204,6 +204,43 @@ def session_close_minute(d: date) -> int:
     """`session_close(d)` as minute-of-day: 780 on an early close, 960 otherwise."""
     close = session_close(d)
     return close.hour * 60 + close.minute
+
+
+# The regular session opens at 09:30 ET on every session day.
+SESSION_OPEN = time(9, 30)
+
+# The broker's after-hours session runs from the close to 20:00 ET, or to 17:00
+# after an early close (SB-1964). Only limit orders for whole shares execute in
+# it; a fractional order is regular-hours only.
+AFTER_HOURS_CLOSE = time(20, 0)
+EARLY_AFTER_HOURS_CLOSE = time(17, 0)
+
+
+def is_session_day(d: date) -> bool:
+    """A weekday that is not a market holiday, as far as the tables know.
+
+    Outside CALENDAR_FROM .. CALENDAR_THROUGH every weekday reads as a session.
+    """
+    return d.weekday() < 5 and d not in MARKET_HOLIDAYS
+
+
+def after_hours_close(d: date) -> time:
+    """When the broker's after-hours session on `d` ends: 20:00, 17:00 after an
+    early close."""
+    return EARLY_AFTER_HOURS_CLOSE if d in EARLY_CLOSES else AFTER_HOURS_CLOSE
+
+
+def next_session_open(at: datetime) -> datetime:
+    """When the next regular session opens, seen from `at`: today's 09:30 when
+    `at` is a session day before the open, otherwise 09:30 on the next session
+    day. Naive exchange-local, like every trd timestamp."""
+    day = at.date()
+    if is_session_day(day) and at.time() < SESSION_OPEN:
+        return datetime.combine(day, SESSION_OPEN)
+    day += timedelta(days=1)
+    while not is_session_day(day):
+        day += timedelta(days=1)
+    return datetime.combine(day, SESSION_OPEN)
 
 
 def closures_for_week(start: date, end: date) -> list[MarketClosure]:

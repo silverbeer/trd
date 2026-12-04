@@ -32,12 +32,14 @@ from trd.models import (
     OutboxOrder,
     Side,
     WithheldOrder,
-    intent_expires_at,
-    intent_expiry_cutoff,
-    intent_is_late,
     is_human,
 )
-from trd.models.engine import STALE_INTENT_MINUTES
+from trd.models.engine import (
+    INTENT_LATE_LEAD_MINUTES,
+    ORDER_LIMIT,
+    STALE_INTENT_MINUTES,
+    price_tick,
+)
 from trd.repos import AccountRepo
 from trd.repos.engine import (
     EngineConfigRepo,
@@ -90,17 +92,20 @@ class OutboxService:
         """
         config, account = self._live()
         guard = self.guards.live_guard(config)
-        cutoff = intent_expiry_cutoff(now)
         actionable = [
             (intent, instrument)
             for intent, instrument in reversed(self.intents.list_for(account.id))
             if intent.is_open
         ]
-        pending = [
+        live = [
             (intent, instrument)
             for intent, instrument in actionable
-            if intent.status == IntentStatus.PENDING and intent.created_at >= cutoff
+            if intent.status == IntentStatus.PENDING and not intent.lapsed_at(now)
         ]
+        # Queued for a later session (SB-1964): listed so a person can see them,
+        # never in `orders` until their session opens.
+        queued = [_spec(i, inst, now) for i, inst in live if i.queued_at(now)]
+        pending = [(i, inst) for i, inst in live if not i.queued_at(now)]
         # The human sleeve (SB-1742): the owner's own buys and the exits the
         # engine runs on them. The engine's halt and caps are the engine's; the
         # human sleeve's loss stop withholds its buys, never its exits.
@@ -128,6 +133,7 @@ class OutboxService:
                 halt_reason=guard.halt_reason,
                 orders=orders,
                 withheld=withheld,
+                queued=queued,
             )
         # What is already committed without this outbox: today's buying minus the
         # pending buys about to be counted one by one, and the slots held by
@@ -138,7 +144,7 @@ class OutboxService:
                 i.notional
                 for i, _ in pending
                 if i.side == Side.BUY
-                and i.created_at.date() == now.date()
+                and i.starts_at.date() == now.date()
                 and not is_human(i.strategy)
             ),
             Decimal(0),
@@ -170,7 +176,7 @@ class OutboxService:
                 else:
                     orders.append(spec)
                 continue
-            if intent.created_at < stale_before:
+            if intent.starts_at < stale_before:
                 stale = f"stale — sized off a quote from {intent.created_at:%H:%M}"
                 if not include_stale:
                     withheld.append(WithheldOrder(order=spec, reason=stale, stale=True))
@@ -182,18 +188,28 @@ class OutboxService:
                 continue
             tally.take(intent.notional)
             orders.append(spec)
-        return Outbox(account=account.name, at=now, orders=orders, withheld=withheld)
+        return Outbox(account=account.name, at=now, orders=orders, withheld=withheld, queued=queued)
 
     @staticmethod
     def _human_withheld(
         intent: OrderIntent, now: datetime, human_halted: bool, include_stale: bool
     ) -> str | None:
         """Why a human buy is withheld, or None to hand it over. Its own loss stop
-        and the staleness rule every buy is under — never the engine's caps."""
+        and the staleness rule every buy is under — never the engine's caps.
+
+        A buy queued for the open (SB-1964) was sized the evening before on
+        purpose: its staleness runs from the open it was queued for, so the
+        runner has the same half hour to place it as any other buy."""
         if human_halted:
             return "human sleeve halted by its loss stop — 'trd engine human resume'"
         stale_before = now - timedelta(minutes=STALE_INTENT_MINUTES)
-        if intent.created_at < stale_before and not include_stale:
+        if intent.starts_at < stale_before and not include_stale:
+            if intent.not_before is not None:
+                deadline = intent.not_before + timedelta(minutes=STALE_INTENT_MINUTES)
+                return (
+                    f"stale — queued for the {intent.not_before:%H:%M} open and not placed "
+                    f"by {deadline:%H:%M}"
+                )
             return f"stale — sized off a quote from {intent.created_at:%H:%M}"
         return None
 
@@ -292,8 +308,10 @@ def _refused(intent: OrderIntent, answer: str) -> IntentAckError:
 
 
 def _spec(intent: OrderIntent, instrument: Instrument, now: datetime) -> OutboxOrder:
-    expires_at = intent_expires_at(intent.created_at)
-    late = intent_is_late(intent.created_at)
+    expires_at = intent.lapses_at
+    # Late: it became actionable within the last INTENT_LATE_LEAD_MINUTES before it
+    # lapses — an approval placed now has minutes, not hours.
+    late = expires_at - intent.starts_at <= timedelta(minutes=INTENT_LATE_LEAD_MINUTES)
     note = None
     if late:
         left = max(0, int((expires_at - now).total_seconds() // 60))
@@ -301,12 +319,27 @@ def _spec(intent: OrderIntent, instrument: Instrument, now: datetime) -> OutboxO
             f"written {intent.created_at:%H:%M} ET: an approval placed now has {left} "
             f"minute(s) before it expires at {expires_at:%H:%M} ET"
         )
+    limit = intent.order_type == ORDER_LIMIT
     return OutboxOrder(
         intent_id=intent.id,
         ref_id=intent.ref_id,
         symbol=instrument.symbol,
         side=intent.side,
-        quantity=f"{intent.quantity.quantize(SHARE_QUANTUM, rounding=ROUND_DOWN):f}",
+        # A limit order takes whole shares only (the broker's rule): it was sized
+        # in whole shares, and its quantity is printed without a fraction.
+        quantity=(
+            f"{intent.quantity.to_integral_value(rounding=ROUND_DOWN):f}"
+            if limit
+            else f"{intent.quantity.quantize(SHARE_QUANTUM, rounding=ROUND_DOWN):f}"
+        ),
+        type=intent.order_type or "market",
+        limit_price=(
+            f"{price_tick(intent.limit_price):f}"
+            if limit and intent.limit_price is not None
+            else None
+        ),
+        market_hours=intent.market_hours or "regular_hours",
+        not_before=intent.not_before,
         ref_price=intent.ref_price,
         notional=intent.notional,
         strategy=intent.strategy,
