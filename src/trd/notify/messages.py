@@ -286,10 +286,23 @@ def _shares(quantity: Decimal) -> str:
 
 
 def _order_terms(intent: OrderIntent, symbol: str) -> str:
+    if intent.limit_price is not None:
+        return (
+            f"{intent.side.value.upper()} {symbol} {_shares(intent.quantity)} sh "
+            f"LIMIT {_money(intent.limit_price)} after hours"
+        )
     return (
         f"{intent.side.value.upper()} {symbol} {_shares(intent.quantity)} sh "
         f"(~${_money(intent.notional)} @ {_money(intent.ref_price)})"
     )
+
+
+def _expires(intent: OrderIntent) -> str:
+    """When it lapses, with the day when that is not the day it was written."""
+    lapses = intent.lapses_at
+    if lapses.date() == intent.created_at.date():
+        return f"{lapses:%H:%M}"
+    return f"{lapses:%a %H:%M}"
 
 
 def _why(intent: OrderIntent) -> str:
@@ -303,11 +316,21 @@ def intent_message(row: OrderIntentRow, label: str | None = None) -> str:
     """A live engine's order, stated as an order and not as a fill: nothing has
     traded yet, and nothing will until the outbox is drained and it is approved."""
     intent = row.intent
+    if intent.not_before is not None:
+        # Queued for the open (SB-1964): nothing reaches the broker app tonight.
+        wait = (
+            f"Queued for the open: placed {intent.not_before:%a %H:%M} ET as a market "
+            f"order, approve it then; expires {_expires(intent)}"
+        )
+    else:
+        wait = (
+            "Waiting for the outbox; approve in your broker app when it arrives, "
+            f"expires {_expires(intent)}"
+        )
     return "\n".join(
         [
             f"{_live_head(label)} {_order_terms(intent, row.instrument.symbol)} — "
-            f"{_why(intent)}. Waiting for the outbox; approve in your broker app when it "
-            f"arrives, expires {intent_expires_at(intent.created_at):%H:%M}",
+            f"{_why(intent)}. {wait}",
             intent.reason,
         ]
     )
@@ -320,7 +343,7 @@ def approval_message(ack: OutboxAck, label: str | None = None) -> str:
     return "\n".join(
         [
             f"{_live_head(label)} approve {_order_terms(intent, ack.symbol)} in your "
-            f"broker app — expires {intent_expires_at(intent.created_at):%H:%M} ET",
+            f"broker app — expires {_expires(intent)} ET",
             f"{_why(intent)}: {intent.reason}",
         ]
     )
@@ -392,11 +415,12 @@ def exit_waiting_message(waiting: WaitingExit, minutes: int, label: str | None =
         )
     else:
         where = "not placed yet — check the live runner (~/Library/Logs/trd-live-runner.log)"
+    lapses = waiting.lapses_at or intent_expires_at(waiting.since)
     return "\n".join(
         [
             f"🚨 {_live_head(label)} {_why_rule(waiting.rule).upper()} waiting {minutes} min — "
             f"{_h(waiting.symbol)} @ {_money(waiting.ref_price)} when decided",
-            f"{where}. Lapses unfilled at {intent_expires_at(waiting.since):%H:%M} ET.",
+            f"{where}. Lapses unfilled at {lapses:%H:%M} ET.",
             f"Why: {_h(waiting.reason)}",
         ]
     )

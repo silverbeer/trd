@@ -40,7 +40,17 @@ APPROVALS = f"{PREFIX}get_trade_approvals"
 SETTING = f"{PREFIX}get_trade_approval_setting"
 
 # The fields of an outbox spec that are order parameters, passed through as-is.
-ORDER_FIELDS = ("symbol", "side", "type", "quantity", "time_in_force", "market_hours")
+# limit_price is set only on an after-hours limit order (SB-1964); a null one is
+# left out of the call rather than sent as null.
+ORDER_FIELDS = (
+    "symbol",
+    "side",
+    "type",
+    "quantity",
+    "time_in_force",
+    "market_hours",
+    "limit_price",
+)
 
 # What a failed sign-in looks like in a tool error. The init event's server
 # status is the reliable signal; this catches a token that lapses mid-session.
@@ -211,7 +221,10 @@ def _qty(value: Any) -> Decimal | None:
 
 def args_for(spec: dict[str, Any], account: str, tool: str) -> dict[str, Any]:
     """The exact arguments the model is told to pass. Review takes no ref_id."""
-    args = {"account_number": account, **{k: spec[k] for k in ORDER_FIELDS if k in spec}}
+    args = {
+        "account_number": account,
+        **{k: spec[k] for k in ORDER_FIELDS if spec.get(k) is not None},
+    }
     if tool == "place":
         args["ref_id"] = spec["ref_id"]
     return args
@@ -224,6 +237,9 @@ def _same_order(call_input: dict[str, Any], spec: dict[str, Any], account: str) 
         and str(call_input.get("side", "")).lower() == str(spec["side"]).lower()
         and _qty(call_input.get("quantity")) == _qty(spec["quantity"])
         and str(call_input.get("type", "")).lower() == str(spec.get("type", "")).lower()
+        and _qty(call_input.get("limit_price")) == _qty(spec.get("limit_price"))
+        and str(call_input.get("market_hours") or "regular_hours").lower()
+        == str(spec.get("market_hours") or "regular_hours").lower()
         and call_input.get("dollar_amount") in (None, "")
     )
 

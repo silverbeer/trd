@@ -321,6 +321,13 @@ trd engine outbox [--include-stale] [--json]
                                       # market, time_in_force gfd, market_hours regular_hours, plus
                                       # ref_price, notional, reason, created_at, expires_at (the
                                       # close of its session: 16:00 ET, 13:00 on a half-day). Oldest
+                                      # AFTER HOURS (SB-1964, migration 038): an after-hours limit
+                                      # order carries type limit, limit_price, market_hours
+                                      # extended_hours, a whole-share quantity and expires_at 20:00
+                                      # (17:00 after an early close). An order QUEUED for the open
+                                      # (not_before) is listed in "queued", never in "orders", until
+                                      # 09:30; it lapses at that session's close and goes stale 30 min
+                                      # after the open. The runner runs 09:30-20:15 for them
                                       # first; already-expired ones left out (not swept — read-only
                                       # connection). Written in the 15 min before the close (15:45,
                                       # 12:45 on a half-day) = "late": true + a note: minutes left.
@@ -452,9 +459,12 @@ trd engine close SYM [--reason TEXT] [--rm] [--notify] [--json]
                                       # id and ref_id (the runner may already have placed it), never
                                       # a second order; a partial one, one submitted/awaiting
                                       # approval, an open buy, or an open manual close refuses.
-                                      # Every refusal (and the quote) before any write. Refused after
-                                      # the close (16:00 ET, 13:00 on a half-day) and at weekends
-                                      # (it would lapse unplaced). Sweeps
+                                      # Every refusal (and the quote) before any write. Outside the
+                                      # session (SB-1964): a WHOLE number of shares between the close
+                                      # and 20:00 ET (17:00 after a half-day) = an after-hours LIMIT
+                                      # order (default quote - 0.5%, --limit P overrides); anything
+                                      # else (a fraction, night, weekend, holiday, pre-market) is
+                                      # QUEUED for the next 09:30 open as a market order. Sweeps
                                       # only THIS name's lapsed intents; the rest are the scan's, so
                                       # its expired-exit alert still fires. --rm = also 'engine rm'.
                                       # --notify: paper → channel, live → PRIVATE alert chat. Never
@@ -467,13 +477,19 @@ trd engine close SYM [--reason TEXT] [--rm] [--notify] [--json]
                                       # and replay error; money totals keep it
 trd engine human [--json]             # HUMAN SLOTS on the live engine (SB-1742, migration 037):
 trd engine human set --slots N --capital C [--bridge N | --no-bridge] [--max-loss D]
-trd engine human buy SYM [--note T] [--notify]   # you pick the ENTRY, the engine runs the EXIT
+trd engine human buy SYM [--note T] [--limit P] [--notify]   # you pick the ENTRY, the engine runs the EXIT
 trd engine human run SYM [--off]      # let it run: skip target + time exit (stop/trail/indicator stay)
 trd engine human resume               # lift the human loss-stop halt
                                       # A human slot is an engine_position with strategy 'human',
                                       # from a buy intent sized human capital / slots with
                                       # plan_entry's stop/target; runner + phone approval as usual.
-                                      # Session hours only. ONE capital, two sleeves: --capital is
+                                      # After the close (SB-1964): as many WHOLE shares as one slot
+                                      # pays for go out as an after-hours limit order (quote + 0.5%,
+                                      # --limit P overrides) until 20:00 ET; when not one share fits
+                                      # the slot (or there is no after-hours session left) the
+                                      # fractional buy is QUEUED for the next 09:30 open, sized on
+                                      # the price seen now. Broker rule: fractional = market order in
+                                      # regular hours only. ONE capital, two sleeves: --capital is
                                       # ADDED to the total; each sleeve its own T+1 ledger + bridge
                                       # (human flows = filled human intents, subtracted from the
                                       # account's — live only, every live txn is an intent fill).

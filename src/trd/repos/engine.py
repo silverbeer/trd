@@ -46,7 +46,8 @@ _INTENT_COLS = (
     "id, account_id, instrument_id, side, quantity, ref_price, notional, reason, rule, "
     "strategy, signal_id, position_id, stop_price, target_price, atr_at_entry, ref_id, "
     "status, approval_id, broker_order_id, created_at, submitted_at, resolved_at, error, "
-    "filled_quantity, fill_price, fees"
+    "filled_quantity, fill_price, fees, not_before, expires_at, order_type, limit_price, "
+    "market_hours"
 )
 
 
@@ -670,14 +671,22 @@ class OrderIntentRepo:
         stop_price: Decimal | None = None,
         target_price: Decimal | None = None,
         atr_at_entry: Decimal | None = None,
+        not_before: datetime | None = None,
+        expires_at: datetime | None = None,
+        order_type: str | None = None,
+        limit_price: Decimal | None = None,
+        market_hours: str | None = None,
     ) -> OrderIntent:
+        if (order_type is None) != (limit_price is None):
+            raise ValueError("a limit order needs a limit price, and only a limit order has one")
         row = self.conn.execute(
             f"""
             INSERT INTO order_intent
                 (account_id, instrument_id, side, quantity, ref_price, notional, reason, rule,
                  strategy, signal_id, position_id, stop_price, target_price, atr_at_entry,
-                 ref_id, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ref_id, status, created_at, not_before, expires_at, order_type, limit_price,
+                 market_hours)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING {_INTENT_COLS}
             """,
             [
@@ -686,7 +695,9 @@ class OrderIntentRepo:
                 side.value,
                 quantity,
                 ref_price,
-                quantity * ref_price,
+                # A limit order can spend (or must take) up to its limit: what it
+                # reserves in the cash ledger and counts against a cap (SB-1964).
+                quantity * (limit_price if limit_price is not None else ref_price),
                 reason,
                 rule,
                 strategy,
@@ -700,6 +711,11 @@ class OrderIntentRepo:
                 str(uuid.uuid4()),
                 IntentStatus.PENDING.value,
                 created_at,
+                not_before,
+                expires_at,
+                order_type,
+                limit_price,
+                market_hours,
             ],
         ).fetchone()
         assert row is not None
@@ -795,7 +811,9 @@ class OrderIntentRepo:
         resolved_at: datetime,
         instrument_id: int | None = None,
     ) -> list[tuple[OrderIntent, Instrument]]:
-        """Expire every unplaced or unapproved intent created before `cutoff` —
+        """Expire every unplaced or unapproved intent lapsed at `resolved_at` (now):
+        one with its own expires_at once that has passed, any other that became
+        actionable before `cutoff` —
         only those on `instrument_id` when given (a manual close sweeps its own
         name and leaves the rest, and their alert, to the scan).
 
@@ -804,8 +822,21 @@ class OrderIntentRepo:
         it, and only the broker's answer may resolve that one.
         """
         marks = ", ".join("?" for _ in EXPIRABLE_INTENT_STATUSES)
-        where = f"WHERE o.account_id = ? AND o.status IN ({marks}) AND o.created_at < ?"
-        params: list[object] = [account_id, *(s.value for s in EXPIRABLE_INTENT_STATUSES), cutoff]
+        # An intent with its own expires_at (an after-hours limit order) lapses at
+        # that instant; every other one by the session cutoff, measured from when
+        # it became actionable — an order queued for the next open is not stale
+        # tonight (SB-1964). Same rule as OrderIntent.lapsed_at.
+        where = (
+            f"WHERE o.account_id = ? AND o.status IN ({marks}) AND ("
+            "(o.expires_at IS NULL AND coalesce(o.not_before, o.created_at) < ?) "
+            "OR o.expires_at <= ?)"
+        )
+        params: list[object] = [
+            account_id,
+            *(s.value for s in EXPIRABLE_INTENT_STATUSES),
+            cutoff,
+            resolved_at,
+        ]
         if instrument_id is not None:
             where += " AND o.instrument_id = ?"
             params.append(instrument_id)
@@ -821,7 +852,8 @@ class OrderIntentRepo:
         too old to trust. Only PENDING: an approval or an order already exists for
         anything further along, and only the broker may resolve that."""
         stale = self._list(
-            "WHERE o.account_id = ? AND o.status = ? AND o.side = ? AND o.created_at < ?",
+            "WHERE o.account_id = ? AND o.status = ? AND o.side = ? "
+            "AND coalesce(o.not_before, o.created_at) < ?",
             [account_id, IntentStatus.PENDING.value, Side.BUY.value, cutoff],
         )
         for intent, _ in stale:

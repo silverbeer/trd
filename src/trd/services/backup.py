@@ -28,7 +28,7 @@ from trd.errors import TrdError
 from trd.models import EngineMode, SizingMode
 from trd.repos.engine import DEFAULT_EARNINGS_BLACKOUT_DAYS
 
-BACKUP_VERSION = 13
+BACKUP_VERSION = 14
 # v1 predates exit triggers and the engine; v2 keyed engine signals by bar date and
 # dropped the engine config fields added after it; v3 predates the point-in-time
 # earnings archive; v4 predates recorded income; v5 predates live-engine order
@@ -55,7 +55,7 @@ BACKUP_VERSION = 13
 # every refill its owner set spare cash aside to cover. v13: human slots (SB-1742)
 # — old code would restore human positions as engine trades with no sleeve, their
 # cash spent from the engine's ledger and their let-run flags gone.
-SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 
 
 class BackupStats(BaseModel):
@@ -368,6 +368,12 @@ def export_data(conn: duckdb.DuckDBPyConnection) -> dict:
             "signal_strategy": r[23],
             "signal_bar_ts": _iso(r[24]),
             "position_opened_at": _iso(r[25]),
+            # v14 (SB-1964): an order queued for the open or an after-hours limit.
+            "not_before": _iso(r[26]),
+            "expires_at": _iso(r[27]),
+            "order_type": r[28],
+            "limit_price": str(r[29]) if r[29] is not None else None,
+            "market_hours": r[30],
         }
         for r in rows(
             """
@@ -375,7 +381,8 @@ def export_data(conn: duckdb.DuckDBPyConnection) -> dict:
                    o.rule, o.strategy, o.stop_price, o.target_price, o.atr_at_entry, o.ref_id,
                    o.status, o.approval_id, o.broker_order_id, o.created_at, o.submitted_at,
                    o.resolved_at, o.error, o.filled_quantity, o.fill_price, o.fees,
-                   s.strategy, s.bar_ts, p.opened_at
+                   s.strategy, s.bar_ts, p.opened_at, o.not_before, o.expires_at,
+                   o.order_type, o.limit_price, o.market_hours
             FROM order_intent o
             JOIN account_named a ON a.id = o.account_id
             JOIN instrument i ON i.id = o.instrument_id
@@ -1006,9 +1013,10 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
                  (account_id, instrument_id, side, quantity, ref_price, notional, reason, rule,
                   strategy, signal_id, position_id, stop_price, target_price, atr_at_entry,
                   ref_id, status, approval_id, broker_order_id, created_at, submitted_at,
-                  resolved_at, error, filled_quantity, fill_price, fees)
+                  resolved_at, error, filled_quantity, fill_price, fees, not_before,
+                  expires_at, order_type, limit_price, market_hours)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 account_id[intent["account"]],
                 instrument_id[intent["symbol"]],
@@ -1035,6 +1043,12 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
                 _dec(intent.get("filled_quantity")),
                 _dec(intent.get("fill_price")),
                 _dec(intent.get("fees")),
+                # v13 and older carry none: actionable at once, market, regular hours.
+                _stamp_or_none(intent.get("not_before")),
+                _stamp_or_none(intent.get("expires_at")),
+                intent.get("order_type"),
+                _dec(intent.get("limit_price")),
+                intent.get("market_hours"),
             ],
         )
 

@@ -291,8 +291,17 @@ TRD_HOME=~/.trd-live trd engine human                        # the sleeve at a g
 
 - **The buy** is sized to one human slot (human capital / slots), with the stop
   and target the engine would set. The runner places it; you approve it in the
-  app. Session hours only (09:30-16:00 ET): pre-market it would be stale by the
-  open. Unplaced after 30 minutes it is withheld as stale, like any buy.
+  app. Unplaced after 30 minutes it is withheld as stale, like any buy.
+- **After the close** (SB-1964) the broker executes only limit orders for WHOLE
+  shares, until 20:00 ET (17:00 after a half-day). When one share fits the slot,
+  the buy goes out as one: as many whole shares as the slot pays for, limit at
+  the quote + 0.5% (`--limit P` to choose). Otherwise — a $28 slot cannot buy
+  one share of a $490 name — the fractional buy is **queued for the open**: the
+  runner places it as a market order at 09:30 and you approve it then. Night,
+  weekend and holiday buys are always queued. `trd engine close SYM` follows the
+  same rule: a whole number of shares sells after hours at a limit (quote
+  - 0.5%), a fraction waits for the open. Nothing watches a stop after hours:
+  the engine manages the position from the 09:30 scan.
 - **The exit** is the engine's: stop, trailing stop, 2R target, indicator and
   10-session time exit. `human run SYM` skips the target and the time exit; the
   stop and trail stay. `trd engine close SYM` closes it by hand.

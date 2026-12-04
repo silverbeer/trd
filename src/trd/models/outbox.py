@@ -30,6 +30,8 @@ class OutboxOrder(BaseModel):
     type: str = "market"
     time_in_force: str = "gfd"
     market_hours: str = "regular_hours"
+    # Only on a limit order: an after-hours order for whole shares (SB-1964).
+    limit_price: str | None = None
 
     ref_price: Decimal  # the price the scan saw, not a quote
     notional: Decimal
@@ -44,6 +46,8 @@ class OutboxOrder(BaseModel):
     # has minutes to land.
     late: bool = False
     note: str | None = None
+    # Queued for a later session (SB-1964): handed over from this instant.
+    not_before: datetime | None = None
 
 
 class WithheldOrder(BaseModel):
@@ -67,6 +71,9 @@ class Outbox(BaseModel):
     halted: bool = False
     halt_reason: str | None = None
     withheld: list[WithheldOrder] = []
+    # Pending intents queued for a session that has not opened yet (SB-1964):
+    # listed for a person to see, never placed until `not_before`.
+    queued: list[OutboxOrder] = []
 
 
 class OutboxAck(BaseModel):

@@ -27,6 +27,7 @@ from decimal import Decimal
 import duckdb
 from pydantic import BaseModel
 
+from trd.data.market_calendar import SESSION_OPEN, is_session_day
 from trd.engine.bars import DAILY
 from trd.engine.settlement import CashLedger, ledger
 from trd.errors import NotTradableError, TrdError
@@ -34,17 +35,17 @@ from trd.models import (
     HUMAN_MAX_LOSS_FRACTION,
     HUMAN_STRATEGY,
     EngineHuman,
+    IntentStatus,
     OrderIntentRow,
     PositionRow,
     Side,
     SizingMode,
-    intent_expires_at,
     is_human,
 )
 from trd.providers.base import MarketDataProvider
 from trd.services.engine import ATR_PERIOD, EngineService, plan_entry
+from trd.services.off_hours import Window, order_timing
 from trd.services.sync import SyncService
-from trd.timeframes import SESSION_OPEN_MINUTE
 
 # Daily bars a human buy needs before it can size a stop: ATR(14) wants 15.
 MIN_BARS = ATR_PERIOD + 1
@@ -89,6 +90,9 @@ class HumanBuy(BaseModel):
     backfilled: int = 0
     # Sessions the stop's ATR was taken over: 14, or fewer for a young listing.
     atr_sessions: int = ATR_PERIOD
+    # session (market order now), after_hours (whole-share limit order now) or
+    # queued (market order at the next open) — SB-1964.
+    window: Window = Window.SESSION
 
 
 class HumanService:
@@ -222,13 +226,22 @@ class HumanService:
         )
         return self.view()
 
-    def buy(self, symbol: str, at: datetime, note: str | None = None) -> HumanBuy:
+    def buy(
+        self,
+        symbol: str,
+        at: datetime,
+        note: str | None = None,
+        limit: Decimal | None = None,
+    ) -> HumanBuy:
         """Ask for a human buy: a buy intent sized to one human slot, with the
         engine's own entry plan. Nothing is bought until the broker fills it.
 
-        Every refusal comes before any write. Refused outside the session: an
-        intent sits PENDING until the runner's next pass, and one written before
-        the open would be stale (sized off yesterday's close) by the time it ran.
+        Every refusal comes before any write. Outside the session (SB-1964) the
+        broker executes only whole-share limit orders, until the after-hours
+        session ends: when one share fits the slot it goes out as one (`limit`,
+        else the quote plus AFTER_HOURS_LIMIT_BAND_PCT); otherwise the fractional
+        buy is QUEUED for the next open as a market order, sized now on the price
+        seen now — the stop and target are re-derived from the fill either way.
         """
         config = self.engine.config()
         account = self.engine.account()
@@ -245,14 +258,16 @@ class HumanService:
                 f"The human sleeve is halted: {sleeve.halt_reason} "
                 "'trd engine human resume' lifts it."
             )
-        minute = at.hour * 60 + at.minute
-        if at.weekday() > 4 or minute < SESSION_OPEN_MINUTE or at >= intent_expires_at(at):
-            raise TrdError(
-                "Human buys are taken during the session only (09:30 to the close — 16:00 "
-                "ET, 13:00 on a half-day — weekdays): "
-                "an order written outside it would be sized off a stale price and lapse "
-                "before the runner could place it."
-            )
+        # The window and --limit are checked before anything is written; the order
+        # is priced below, once the quote is in.
+        order_timing(at, Side.BUY, Decimal(1), Decimal(1), limit=limit, budget=sleeve.size)
+        # A human order that lapsed with no scan since to sweep it (an after-hours
+        # limit past 20:00, a queued buy past its close) must not hold its name,
+        # slot or cash against this one (SB-1964). Human BUYS only: a lapsed exit
+        # is left to the scan, whose sweep is what alerts on it.
+        for lapsed, _ in self.engine.intents.list_open(account.id):
+            if lapsed.side == Side.BUY and is_human(lapsed.strategy) and lapsed.lapsed_at(at):
+                self.engine.intents.update(lapsed.id, status=IntentStatus.EXPIRED, resolved_at=at)
         tripped = self._check_loss(sleeve, at)
         if tripped is not None:
             raise TrdError(tripped)
@@ -295,7 +310,13 @@ class HumanService:
         quote = self.engine._quotes([instrument.symbol]).get(instrument.symbol)
         if quote is None:
             raise TrdError(f"No quote for {instrument.symbol} — try again in a moment.")
-        bars = source.with_live_bar(stored, quote, at)
+        # The quote is a bar only on a day that had a session, once it opened: on
+        # a weekend, a holiday or before the open it would invent one (SB-1964).
+        bars = (
+            source.with_live_bar(stored, quote, at)
+            if is_session_day(at.date()) and at.time() >= SESSION_OPEN
+            else stored
+        )
         # Wilder's ATR over N sessions needs N + 1 bars (the first true range
         # reads the close before it). A listing too young for 14 gets what it has.
         atr_sessions = min(ATR_PERIOD, len(bars) - 1)
@@ -311,7 +332,9 @@ class HumanService:
         if plan is None:
             raise TrdError(f"{instrument.symbol}: {skip or 'cannot be sized'}.")
         price = bars[-1].close
-        cost = plan.quantity * price
+        timing = order_timing(at, Side.BUY, plan.quantity, price, limit=limit, budget=sleeve.size)
+        # An after-hours order buys whole shares at most at its limit.
+        cost = timing.quantity * (timing.limit_price or price)
         cash = self.engine.human_cash(at.date())
         assert cash is not None
         if cost > cash.buying_power:
@@ -322,7 +345,7 @@ class HumanService:
             account_id=account.id,
             instrument_id=instrument.id,
             side=Side.BUY,
-            quantity=plan.quantity,
+            quantity=timing.quantity,
             ref_price=price,
             reason=reason,
             strategy=HUMAN_STRATEGY,
@@ -330,6 +353,11 @@ class HumanService:
             stop_price=plan.stop_price,
             target_price=plan.target_price,
             atr_at_entry=plan.atr,
+            not_before=timing.not_before,
+            expires_at=timing.expires_at,
+            order_type=timing.order_type,
+            limit_price=timing.limit_price,
+            market_hours=timing.market_hours,
         )
         return HumanBuy(
             symbol=instrument.symbol,
@@ -338,6 +366,7 @@ class HumanService:
             buying_power=cash.buying_power,
             backfilled=backfilled,
             atr_sessions=atr_sessions,
+            window=timing.window,
         )
 
     def let_run(self, symbol: str, at: datetime, on: bool = True) -> bool:
