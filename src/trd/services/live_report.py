@@ -17,6 +17,7 @@ No network call, like `status()`: marks are the last stored close, and a stale
 one is said at the top rather than averaged into a confident number.
 """
 
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -184,10 +185,20 @@ class LiveReport(BaseModel):
         return change / (worth - change) * 100
 
 
-def live_report(service: EngineService, name: str, on: date) -> LiveReport:
+def live_report(
+    service: EngineService,
+    name: str,
+    on: date,
+    marks: Mapping[str, Decimal] | None = None,
+) -> LiveReport:
     """Build the live report for one engine on `on`. Refuses a paper engine:
     its numbers are already in the daily report, and a message headed "real
-    money" over simulated fills would be the one lie this report cannot tell."""
+    money" over simulated fills would be the one lie this report cannot tell.
+
+    `marks`: live prices by symbol, overriding the stored close for a position
+    that has one (SB-2105). Mid-session the newest stored bar is the morning
+    sync's, so a day move off it is the first five minutes, not the day; the
+    caller that has quotes passes them, and a symbol without one keeps its bar."""
     config = service.config()
     if not config.is_live:
         raise TrdError(
@@ -201,6 +212,9 @@ def live_report(service: EngineService, name: str, on: date) -> LiveReport:
     for position, instrument in service.positions.list_open(account.id):
         dated = service.prices.latest_close_dated(instrument.id)
         marked_on, mark = dated if dated is not None else (None, None)
+        live = (marks or {}).get(instrument.symbol)
+        if live is not None:
+            marked_on, mark = on, live
         row = PositionRow(
             position=position,
             instrument=instrument,

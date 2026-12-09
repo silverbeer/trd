@@ -200,6 +200,20 @@ for view in status report; do
     fi
 done
 
+# The live engine's right-now view for the bot's /live (SB-2105): ENGINE and
+# HUMAN sleeves, marked at live quotes. The quotes come through the shared quote
+# cache the scan just filled, so this is usually zero provider calls. Only on a
+# live home: status.json (just published) says which, and a paper home would
+# refuse it anyway.
+if grep -Eq '"mode": ?"live"' "${TRD_HOME}/status.json" 2>/dev/null; then
+    if trd engine live-now --json > "${TRD_HOME}/live.json.tmp" 2>/dev/null; then
+        mv "${TRD_HOME}/live.json.tmp" "${TRD_HOME}/live.json"
+    else
+        rm -f "${TRD_HOME}/live.json.tmp"
+        echo "could not publish live.json (scan itself succeeded)"
+    fi
+fi
+
 # Full engine state (config, signals, positions with stops/targets/trail marks)
 # plus every transaction — restorable on another machine with `trd restore`.
 BACKUP="${TRD_HOME}/engine-backup.json"

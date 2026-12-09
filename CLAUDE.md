@@ -968,6 +968,13 @@ trd engine live-report [--date ISO] [--notify] [--json]
                                       # connection, no network. Refused on paper. --notify =
                                       # PRIVATE alert chat only (refused without one), nothing
                                       # sent on a date with no bar. --json {message, sent, report}
+trd engine live-now [--quotes/--no-quotes] [--json]
+                                      # the LIVE engine right now (SB-2105), split 🤖 ENGINE /
+                                      # 🧑 HUMAN: worth, today $/%, cash, each sleeve's positions,
+                                      # orders in flight, closes today. Marks at live quotes by
+                                      # default (the stored bar mid-session is the morning sync's).
+                                      # Read-only. Each live scan publishes it as live.json for
+                                      # the bot's /live
 trd engine agenda [--engines ...] [--window 10] [--min-sessions 3] [--json]
                                       # which review findings have EARNED a ticket. The review
                                       # recomputes nightly and does not remember yesterday, so a
@@ -1021,7 +1028,10 @@ trd bot serve [--passes N]            # Telegram command bot: /add SYM [engines]
                                       # changeable and re-registerable, so they are not identity).
                                       # Commands come from the private chat; the channel stays
                                       # one-way. EXACTLY ONE process per bot token (Telegram 409s
-                                      # a second). No order placement by design
+                                      # a second). /live /buy /sell (SB-2105): live
+                                      # HUMAN slots only — queued to the live home,
+                                      # applied as 'human buy' / 'engine close'; the
+                                      # broker app approval is the gate. Paper: no orders
 trd bot check                         # validate the bot's config without taking the poll slot
 trd engine reconcile broker.json [--account NAME] [--compare-cash]
                                       # diff a broker snapshot against what trd believes it holds:

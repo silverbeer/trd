@@ -24,7 +24,7 @@ terminal.
 
 import re
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from html import escape, unescape
 from typing import Any
@@ -50,6 +50,7 @@ from trd.services.daily_report import DailyReport, EngineDay, ExitEvent, TwinDiv
 from trd.services.engine import ScanFill, ScanResult
 from trd.services.human_brief import HumanBrief
 from trd.services.ira_compare import AccountResult, CompareReport, WindowResult
+from trd.services.live_now import LiveNow, NowPosition, Sleeve
 from trd.services.live_report import LivePosition, LiveReport
 from trd.services.review import EnginePack, ReviewResult
 from trd.services.sunday_prep import FuturesQuote, KeyLevel, SectorMove, SundayPrepBriefing
@@ -1962,4 +1963,93 @@ def human_brief_message(brief: HumanBrief) -> str:
         f"name bought the same day. Nothing is ordered — to act: {escape(LIVE_POD)} engine human "
         "buy SYM.</i>",
     ]
+    return "\n".join(lines)
+
+
+# ------------------------------------------------- /live: right now (SB-2105)
+
+_OWNER_HEAD = {
+    "engine": "🤖 ENGINE (the rules' picks)",
+    "human": "🧑 HUMAN (your picks)",
+}
+
+_ORDER_STATUS = {
+    "pending": "waiting for the runner",
+    "submitted": "at the broker",
+    "awaiting_approval": "APPROVE in your broker app",
+}
+
+
+def _signed_usd(value: Decimal | None) -> str:
+    if value is None:
+        return "—"
+    return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+
+
+def _now_position(p: NowPosition, on: date) -> list[str]:
+    r = f", {p.r_now:+.2f}R" if p.r_now is not None else ""
+    stale = "" if p.marked_on == on else f" (mark from {p.marked_on or 'no bar'})"
+    today = "new today" if p.opened_today else f"today {_signed_usd(p.day_change)}"
+    return [
+        f"  {p.symbol}  {_signed_usd(p.unrealized)} ({_pct(p.unrealized_pct)}{r}) · {today}",
+        f"     {p.quantity.normalize():f} sh @ ${p.entry_price:,.2f} → "
+        f"{'$' + format(p.mark, ',.2f') if p.mark is not None else '—'}{stale} · "
+        f"stop ${p.stop_in_force:,.2f} · target ${p.target:,.2f}",
+    ]
+
+
+def _now_sleeve(s: Sleeve, on: date) -> list[str]:
+    head = f"{_OWNER_HEAD[s.owner.value]} — {s.used}/{s.slots} slots"
+    if s.capital is not None:
+        head += f" · ${s.capital:,.0f}"
+    lines = [head]
+    if s.owner.value == "human" and s.halted:
+        lines.append("  ⛔ human buys halted (loss stop) — sells still go")
+    lines.append(
+        f"  today {_signed_usd(s.day_change)} · open {_signed_usd(s.unrealized)}"
+        f" · booked today {_signed_usd(s.realized_today)}"
+    )
+    if not s.positions:
+        lines.append("  no open positions")
+    for p in s.positions:
+        lines.extend(_now_position(p, on))
+    for o in s.orders:
+        what = _ORDER_STATUS.get(o.status.value, o.status.value)
+        why = f" ({o.rule})" if o.rule else ""
+        lines.append(
+            f"  ⏳ {o.side.value.upper()} {o.symbol} {o.quantity.normalize():f}{why} — {what}"
+        )
+    for c in s.closed:
+        r = f", {c.r_multiple:+.2f}R" if c.r_multiple is not None else ""
+        lines.append(f"  ✔ closed {c.symbol} {_signed_usd(c.pnl)}{r} ({c.rule or 'exit'})")
+    return lines
+
+
+def live_now_message(now: LiveNow, label: str | None = None) -> str:
+    """The live engine right now, ENGINE and HUMAN in their own blocks. Plain
+    text (the bot sends no parse_mode)."""
+    marks = "live quotes" if now.live_marks else "stored closes — may lag the market"
+    tag = "" if label in (None, LIVE_LABEL) else _tag(label)
+    lines = [f"{tag}💵 LIVE — {now.as_of:%a %H:%M} ET ({marks})"]
+    if now.halted:
+        lines.append(f"⛔ ENGINE HALTED: {now.halt_reason or 'no reason given'}")
+    lines.append(
+        f"Worth {_usd(now.worth, cents=True)} · today {_signed_usd(now.day_change)} "
+        f"({_pct(now.day_change_pct)})"
+    )
+    since = None if now.unrealized is None else now.realized_all + now.unrealized
+    lines.append(
+        f"Since start {_signed_usd(since)}"
+        f" (booked {_signed_usd(now.realized_all)}, open {_signed_usd(now.unrealized)})"
+    )
+    if now.cash_settled is not None:
+        lines.append(
+            f"Cash settled {_usd(now.cash_settled, cents=True)} · unsettled "
+            f"{_usd(now.cash_unsettled or Decimal(0), cents=True)}"
+        )
+    if not now.market_open:
+        lines.append("No session today — positions as of the last close.")
+    for sleeve in now.sleeves():
+        lines.append("")
+        lines.extend(_now_sleeve(sleeve, now.on))
     return "\n".join(lines)

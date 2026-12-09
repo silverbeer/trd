@@ -19,16 +19,18 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import duckdb
 from pydantic import BaseModel
 
 from trd.errors import NotTradableError, ProviderError, RateLimitedError, TrdError
-from trd.models import Instrument, InstrumentInfo, InstrumentType
+from trd.models import Instrument, InstrumentInfo, InstrumentType, is_human
+from trd.models.engine import OrderIntent
 from trd.providers.base import MarketDataProvider
 from trd.services.engine import EngineService
+from trd.services.human import HumanService
 from trd.services.sync import SyncService
 from trd.services.watchlist import WatchlistService
 
@@ -50,6 +52,20 @@ MAX_RATE_LIMITED_ATTEMPTS = 6
 class CommandKind:
     ADD = "add"
     REMOVE = "rm"
+    # Live human slots from chat (SB-2105). Both write an order INTENT, never an
+    # order: the live runner places it and the broker app's trade approval is
+    # the yes/no. Only ever queued to a live engine's home.
+    HUMAN_BUY = "human_buy"
+    HUMAN_SELL = "human_sell"
+
+
+# A buy or sell typed in chat is a decision about the price seen when it was
+# typed. One that sat in the queue longer than this (a drain failing, a cluster
+# down) is refused rather than placed late: the owner may have changed their
+# mind, and the market certainly moved. Same figure as the outbox's stale buy.
+ORDER_COMMAND_MAX_AGE = timedelta(minutes=30)
+
+TELEGRAM_SELL_REASON = "sold from Telegram"
 
 
 class QueuedCommand(BaseModel):
@@ -176,12 +192,14 @@ class CommandQueueService:
                 _retire(path)
         return results
 
-    def apply(self, command: QueuedCommand) -> AppliedCommand:
+    def apply(self, command: QueuedCommand, now: datetime | None = None) -> AppliedCommand:
         try:
             if command.kind == CommandKind.ADD:
                 return AppliedCommand(command, True, self.add(command.symbol, command.info))
             if command.kind == CommandKind.REMOVE:
                 return AppliedCommand(command, True, self.remove(command.symbol))
+            if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
+                return AppliedCommand(command, True, self.human_order(command, now))
             return AppliedCommand(command, False, f"unknown command {command.kind!r}")
         except RateLimitedError as exc:
             # Yahoo's "come back later" is not an answer about the symbol. Four
@@ -247,6 +265,66 @@ class CommandQueueService:
             )
         return f"{prefix} — {bars} bars pulled, ready to trade."
 
+    def human_order(self, command: QueuedCommand, now: datetime | None = None) -> str:
+        """A /buy or /sell typed in chat, applied as `trd engine human buy` or
+        `trd engine close` would apply it — the same service calls, so chat and
+        terminal cannot drift (SB-2105).
+
+        /sell is for HUMAN slots only. A position the engine opened stays with
+        the rules; closing one by hand is a terminal decision, not a tap.
+        """
+        moment = now or datetime.now()
+        age = moment - command.queued_at
+        if age > ORDER_COMMAND_MAX_AGE:
+            verb = "buy" if command.kind == CommandKind.HUMAN_BUY else "sell"
+            raise TrdError(
+                f"/{verb} {command.symbol} waited {int(age.total_seconds() // 60)} min in the "
+                "queue — too old to act on. Nothing placed; send it again if you still want it."
+            )
+        if command.kind == CommandKind.HUMAN_BUY:
+            result = HumanService(self.conn, self.provider).buy(
+                command.symbol, moment, note="bought from Telegram"
+            )
+            intent = result.intent.intent
+            return (
+                f"🧑 HUMAN BUY {result.symbol} {intent.quantity.normalize():f} sh "
+                f"(~${intent.notional:,.2f} @ ${intent.ref_price:,.2f}, a reference) — "
+                f"intent #{intent.id}.\n"
+                f"Plan: stop ${intent.stop_price:,.2f} · target ${intent.target_price:,.2f}; "
+                "the engine runs the exit from the fill.\n"
+                f"{_timing(intent)}"
+            )
+
+        config = self.engine.config()
+        if not config.is_live:
+            raise TrdError("/sell is for the live engine's human slots; this engine is paper.")
+        account = self.engine.account()
+        held = [
+            p for p, i in self.engine.positions.list_open(account.id) if i.symbol == command.symbol
+        ]
+        if not held:
+            raise TrdError(f"No open position in {command.symbol}. /live shows the book.")
+        if not is_human(held[0].strategy):
+            raise TrdError(
+                f"{command.symbol} is an 🤖 ENGINE position ({held[0].strategy}), not a human "
+                "slot — the rules manage its exit. To override them, run "
+                f"'trd engine close {command.symbol}' from a terminal."
+            )
+        result = self.engine.close(command.symbol, reason=TELEGRAM_SELL_REASON, at=moment)
+        if result.intent is None:
+            raise TrdError(f"{command.symbol}: the close wrote no sell order.")
+        intent = result.intent.intent
+        verb = "adopted the pending exit" if result.adopted is not None else "queued"
+        lines = [
+            f"🧑 HUMAN SELL {result.symbol} {intent.quantity.normalize():f} sh "
+            f"(~${intent.notional:,.2f} @ ${intent.ref_price:,.2f}, a reference) — "
+            f"{verb}, intent #{intent.id}.",
+            _timing(intent),
+        ]
+        if result.warning:
+            lines.append(f"warning: {result.warning}")
+        return "\n".join(lines)
+
     def _profiled(self, symbol: str, info: InstrumentInfo | None = None) -> Instrument:
         """The instrument, created or re-profiled from the provider as needed.
 
@@ -297,6 +375,25 @@ class CommandQueueService:
                 return f"{note} — the open position closes when the manual sell fills."
             return f"{note} — the open position stays and will close on its own exit rules."
         return note
+
+
+def _timing(intent: OrderIntent) -> str:
+    """When the runner places it and when it lapses, without the terminal markup."""
+    if intent.limit_price is not None:
+        return (
+            f"After hours: a whole-share LIMIT order at ${intent.limit_price:,.2f}. The live "
+            "runner places it on its next pass, then approve it in your broker app. "
+            f"Unfilled by {intent.lapses_at:%H:%M} ET it lapses."
+        )
+    if intent.not_before is not None:
+        return (
+            f"Queued for the open: placed {intent.not_before:%a %H:%M} ET as a market order — "
+            f"approve it in your broker app then. Lapses {intent.lapses_at:%H:%M} ET."
+        )
+    return (
+        "The live runner places it on its next pass (<=10 min), then approve it in your "
+        f"broker app. Expires {intent.lapses_at:%H:%M} ET."
+    )
 
 
 def _label(instrument: Instrument) -> str:
