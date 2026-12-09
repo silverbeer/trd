@@ -286,7 +286,7 @@ class CommandQueueService:
                 command.symbol, moment, note="bought from Telegram"
             )
             intent = result.intent.intent
-            return (
+            text = (
                 f"🧑 HUMAN BUY {result.symbol} {intent.quantity.normalize():f} sh "
                 f"(~${intent.notional:,.2f} @ ${intent.ref_price:,.2f}, a reference) — "
                 f"intent #{intent.id}.\n"
@@ -294,6 +294,7 @@ class CommandQueueService:
                 "the engine runs the exit from the fill.\n"
                 f"{_timing(intent)}"
             )
+            return text + self._join_universe(result.symbol, command.info)
 
         config = self.engine.config()
         if not config.is_live:
@@ -324,6 +325,22 @@ class CommandQueueService:
         if result.warning:
             lines.append(f"warning: {result.warning}")
         return "\n".join(lines)
+
+    def _join_universe(self, symbol: str, info: InstrumentInfo | None) -> str:
+        """A name bought from chat joins the live universe (SB-2105), so the
+        syncs keep its bars and earnings dates current like every other name.
+
+        After the buy, never before: a refused buy must leave the universe as it
+        was. And never fatal: the order intent is already written, and an add
+        that fails must not read as a buy that failed.
+        """
+        if symbol in {i.symbol for i in self.engine.universe()}:
+            return ""
+        try:
+            added = self.add(symbol, info)
+        except TrdError as exc:
+            return f"\nNot added to the universe: {exc}. '/add {symbol}' retries."
+        return f"\nUniverse: {added}. Once you sell it, the engine's own rules may trade it."
 
     def _profiled(self, symbol: str, info: InstrumentInfo | None = None) -> Instrument:
         """The instrument, created or re-profiled from the provider as needed.

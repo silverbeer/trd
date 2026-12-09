@@ -31,7 +31,7 @@ from trd.services.live_now import Owner, live_now
 
 from .test_bot import ME, FakeTransport, message
 from .test_engine_human import _bought, _sleeve
-from .test_engine_live import MONDAY, _filled_position
+from .test_engine_live import MONDAY, _filled_position, _names
 from .test_engine_outbox import _no_telegram
 
 __all__ = ["_no_telegram"]
@@ -71,6 +71,41 @@ def test_a_queued_buy_writes_a_human_buy_intent(engine, human, conn, provider):
     assert intent.side == Side.BUY and intent.strategy == HUMAN_STRATEGY
     assert "HUMAN BUY AAA" in result.message and "stop" in result.message
     assert "approve it in your broker app" in result.message
+
+
+def test_a_buy_outside_the_universe_adds_the_name_after_the_buy(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    _names(conn, provider, "ZZZ")  # priced and with history, not in the universe
+    assert "ZZZ" not in {i.symbol for i in engine.universe()}
+
+    result = CommandQueueService(conn, provider).apply(
+        _command(CommandKind.HUMAN_BUY, "ZZZ"), now=MONDAY
+    )
+
+    assert result.ok, result.message
+    assert "ZZZ" in {i.symbol for i in engine.universe()}
+    assert "Universe:" in result.message and "engine's own rules may trade it" in result.message
+
+
+def test_a_buy_of_a_universe_name_says_nothing_about_the_universe(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    result = CommandQueueService(conn, provider).apply(
+        _command(CommandKind.HUMAN_BUY, "AAA"), now=MONDAY
+    )
+    assert result.ok and "Universe:" not in result.message
+
+
+def test_a_refused_buy_leaves_the_universe_alone(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA", slots=1)
+    _bought(engine, human, conn, "AAA")
+    _names(conn, provider, "ZZZ")
+
+    result = CommandQueueService(conn, provider).apply(
+        _command(CommandKind.HUMAN_BUY, "ZZZ"), now=MONDAY
+    )
+
+    assert not result.ok and "slot" in result.message
+    assert "ZZZ" not in {i.symbol for i in engine.universe()}
 
 
 def test_a_refused_buy_reports_why_and_writes_nothing(engine, human, conn, provider):
