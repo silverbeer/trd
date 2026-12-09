@@ -183,6 +183,9 @@ MENU = [
     ("book", "The open book and the strategy scorecard"),
     ("report", "Per-strategy expectancy over closed trades"),
     ("engines", "Which engines this bot can drive"),
+    ("live", "Live engine right now: ENGINE vs HUMAN, today's P&L"),
+    ("buy", "Buy a name into a live HUMAN slot (you approve in your broker app)"),
+    ("sell", "Sell a live HUMAN-slot position (you approve in your broker app)"),
     ("help", "This list"),
 ]
 
@@ -197,14 +200,27 @@ HELP = "\n".join(
         "/report [engine]        per-strategy expectancy",
         "/engines                list the engines this bot drives",
         "",
+        "Live engine (real money):",
+        "/live                   right now: worth, today, 🤖 ENGINE and 🧑 HUMAN",
+        "/buy SYM                buy SYM into a human slot",
+        "/sell SYM               sell a human-slot position",
+        "",
         "Writes are queued and applied by the next scan (<=5 min during the",
         "session). Reads answer from the last published snapshot, so they are",
         "as fresh as the last scan.",
         "",
-        "There is deliberately no order placement here: the engines trade",
-        "simulation accounts and entries/exits stay with the rules.",
+        "/buy and /sell place nothing themselves: they write an order the live",
+        "runner places, and your broker app's trade approval is the yes/no.",
+        "They reach HUMAN slots only — the engine's own trades stay with the",
+        "rules ('trd engine close' from a terminal overrides one).",
     ]
 )
+
+LIVE_SNAPSHOT = "live.json"
+
+# A /live snapshot older than this during the session is said to be stale: the
+# live scan publishes every five minutes, so three missed passes is a problem.
+LIVE_STALE_MINUTES = 15
 
 
 @dataclass(frozen=True)
@@ -241,6 +257,25 @@ def parse(text: str, engines: list[EngineTarget]) -> Command:
         return Command(kind="help", engines=[])
     if verb == "engines":
         return Command(kind="engines", engines=engines)
+
+    if verb == "live":
+        return Command(kind="live", engines=[])
+
+    if verb in ("buy", "sell"):
+        # Real money: the slash is required, so a stray "buy" in chat is not an
+        # order, and exactly one symbol, so "/buy AMD NVDA" is not half-read.
+        if not words[0].startswith("/"):
+            raise ParseError(f"Orders need the slash: /{verb} SYM.")
+        if len(rest) != 1:
+            raise ParseError(f"/{verb} takes one symbol, e.g. /{verb} AMD")
+        symbol = rest[0].upper()
+        if not SYMBOL.match(symbol):
+            raise ParseError(f"{rest[0]!r} does not look like a symbol.")
+        return Command(
+            kind=CommandKind.HUMAN_BUY if verb == "buy" else CommandKind.HUMAN_SELL,
+            engines=[],
+            symbol=symbol,
+        )
 
     if verb in ("status", "book", "positions", "report"):
         kind = "book" if verb == "positions" else verb
@@ -391,6 +426,15 @@ def _by_hand_line(count: int) -> str:
     return f"{count} trade(s) closed by hand — excluded from the scorecard"
 
 
+def _in_session(moment: datetime) -> bool:
+    """A weekday clock, not a market calendar (see `_when_applied`)."""
+    minute = moment.hour * 60 + moment.minute
+    return (
+        moment.weekday() < 5
+        and SESSION_OPEN_MINUTE <= minute < SESSION_OPEN_MINUTE + SESSION_MINUTES
+    )
+
+
 def _when_applied(now: datetime | None = None) -> str:
     """When the queue will actually be drained, in words that are true.
 
@@ -404,12 +448,7 @@ def _when_applied(now: datetime | None = None) -> str:
     matters.
     """
     moment = now or datetime.now()
-    minute = moment.hour * 60 + moment.minute
-    in_session = (
-        moment.weekday() < 5
-        and SESSION_OPEN_MINUTE <= minute < SESSION_OPEN_MINUTE + SESSION_MINUTES
-    )
-    if in_session:
+    if _in_session(moment):
         return "applies on the next scan (<=5 min)"
     return "applies at the next session open (09:30 ET)"
 
@@ -588,6 +627,13 @@ class CommandBot:
             return Reply(self._published(command.engines, "status.txt"))
         if command.kind == "report":
             return Reply(self._report(command.engines))
+        if command.kind == "live":
+            return Reply(self._live())
+        if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
+            live = self._live_engine()
+            if live is None:
+                return Reply("No live engine among this bot's engines — nothing queued.")
+            command = Command(kind=command.kind, engines=[live], symbol=command.symbol)
         return self._queue(command, update_id=update_id, user_id=user_id)
 
     # ------------------------------------------------------------ reads
@@ -638,6 +684,44 @@ class CommandBot:
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)
 
+    def _live_engine(self) -> EngineTarget | None:
+        """The engine whose published status says it trades real money. From
+        the snapshot, not a name: a home is live because its config is, and the
+        bot never opens the database to ask."""
+        for engine in self.engines:
+            raw = read_snapshot(engine.home, "status.json")
+            if raw is None:
+                continue
+            try:
+                if json.loads(raw).get("mode") == "live":
+                    return engine
+            except ValueError:
+                continue
+        return None
+
+    def _live(self, now: datetime | None = None) -> str:
+        engine = self._live_engine()
+        if engine is None:
+            return "No live engine among this bot's engines."
+        raw = read_snapshot(engine.home, LIVE_SNAPSHOT)
+        if raw is None:
+            return f"[{engine.name}] no live snapshot yet — it is published by each live scan."
+        try:
+            payload = json.loads(raw)
+            message = str(payload["message"])
+            as_of = datetime.fromisoformat(payload["live"]["as_of"])
+        except (ValueError, KeyError, TypeError):
+            return f"[{engine.name}] live snapshot unreadable"
+        moment = now or datetime.now()
+        age = int((moment - as_of).total_seconds() // 60)
+        if _in_session(moment) and age > LIVE_STALE_MINUTES:
+            message = (
+                f"⚠️ STALE: published {age} min ago — the live scan may not be running.\n" + message
+            )
+        elif age > 1:
+            message += f"\n(published {age} min ago by the last live scan)"
+        return message
+
     def _published(self, engines: list[EngineTarget], name: str) -> str:
         blocks = []
         for engine in engines:
@@ -660,7 +744,10 @@ class CommandBot:
         #
         # Only `add`: dropping a delisted name is exactly when the provider will
         # not resolve it, and refusing there would trap the name in the universe.
-        if command.kind == CommandKind.ADD and self.verify_symbol is not None:
+        if (
+            command.kind in (CommandKind.ADD, CommandKind.HUMAN_BUY)
+            and self.verify_symbol is not None
+        ):
             try:
                 info = self.verify_symbol(command.symbol)
             except SymbolNotFoundError:
@@ -679,6 +766,24 @@ class CommandBot:
         else:
             info = None
         name = _describe(info) if info is not None else ""
+        if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
+            (engine,) = command.engines
+            enqueue(
+                engine.home,
+                update_id=update_id,
+                kind=command.kind,
+                symbol=command.symbol,
+                user_id=user_id,
+                info=info,
+            )
+            verb = "BUY" if command.kind == CommandKind.HUMAN_BUY else "SELL"
+            what = f"{command.symbol} ({name})" if name else command.symbol
+            return Reply(
+                f"queued: 🧑 HUMAN {verb} {what} → {engine.name}\n"
+                "The live engine picks it up within 10 min and replies here with the "
+                "size, stop and target (or why not). Then the runner places it and "
+                "your broker app asks you to approve. Nothing trades without that."
+            )
         written = []
         for engine in command.engines:
             enqueue(

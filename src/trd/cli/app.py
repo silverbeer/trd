@@ -135,6 +135,7 @@ from trd.notify.messages import (
     human_brief_message,
     intent_message,
     ira_compare_message,
+    live_now_message,
     live_report_message,
     rejected_exit_message,
     review_message,
@@ -217,6 +218,7 @@ from trd.services.human import HumanService
 from trd.services.human_brief import STUDY_SAMPLES, STUDY_SEED, HumanBriefService
 from trd.services.indicators import seed_defaults
 from trd.services.ira_compare import IraCompareService
+from trd.services.live_now import live_now
 from trd.services.live_report import live_report
 from trd.services.outcomes import OutcomeService
 from trd.services.plan import PlanStatus
@@ -3246,6 +3248,49 @@ def engine_live_report(
         console.print(part)
     if notify and not report.market_open:
         console.print("[dim]No session stored for this date — nothing sent.[/dim]")
+
+
+@engine_app.command("live-now")
+def engine_live_now(
+    quotes: Annotated[
+        bool,
+        typer.Option(
+            "--quotes/--no-quotes",
+            help="Mark positions at live quotes (default) or at stored closes (no network).",
+        ),
+    ] = True,
+    as_json: JsonOpt = False,
+) -> None:
+    """The LIVE engine right now, split 🤖 ENGINE (the rules' picks) and 🧑 HUMAN
+    (your human slots): worth, today's move, each sleeve's positions, orders in
+    flight and trades closed today.
+
+    Mid-session the stored bar is the morning sync's, so by default positions are
+    marked at live quotes (through the shared quote cache in a pod). READ-ONLY
+    connection. Each live scan publishes this as live.json, which the bot's
+    /live reads. Refused on a paper engine.
+    """
+    _use_json(as_json)
+    now = datetime.now()
+    label = os.environ.get("TRD_ENGINE_LABEL", "").strip() or LIVE_LABEL
+    try:
+        marks: dict[str, Decimal] = {}
+        if quotes:
+            fetched = _prefetched_quotes(
+                lambda s: sorted({i.symbol for _, i in s.positions.list_open(s.account().id)}),
+                read_only=True,
+            )
+            marks = {sym: q.price for sym, q in fetched.items()}
+        service = _engine_service_ro()
+        snapshot = live_now(service, label, now.date(), now, marks=marks)
+    except TrdError as exc:
+        _fail(exc)
+        return
+    message = live_now_message(snapshot, label)
+    if as_json:
+        _emit_json({"message": message, "live": snapshot.model_dump(mode="json")})
+        return
+    console.print(message, highlight=False, markup=False, soft_wrap=True)
 
 
 @engine_app.command("outcomes")

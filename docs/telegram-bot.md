@@ -109,11 +109,39 @@ book is priced *now*. `trd learn daily-report` defines every line, and if the
 marks it is drawing on are stale it says so at the top instead of printing a
 confident number. On a day the market did not open, nothing is sent at all.
 
+## The live engine: /live, /buy, /sell (SB-2105)
+
+```
+/live        the live engine right now: worth, today $/%, cash, then
+             🤖 ENGINE (the rules' picks) and 🧑 HUMAN (your human slots),
+             each with positions, today's move, orders in flight, closes today
+/buy AMD     buy AMD into a human slot
+/sell AMD    sell a human-slot position (all of it)
+```
+
+`/live` reads `live.json`, which every live scan publishes, so it is up to five
+minutes old. Positions are marked at live quotes. When the snapshot is more than
+15 minutes old during the session, the reply opens with **STALE**.
+
+`/buy` and `/sell` place nothing themselves. Each writes a queued command to the
+live home only, and the live engine applies it within about 10 minutes: the
+same code as `trd engine human buy` and `trd engine close`. It replies with the
+size, stop and target, or with why it refused. Then the live runner places the
+order and **your broker app's trade approval is the yes/no**. Nothing trades
+without it.
+
+- **Slash required, one symbol.** `buy AMD` (no slash) and `/buy AMD NVDA` are
+  refused.
+- **Human slots only.** `/sell` on a name the engine itself holds is refused. The
+  rules manage that exit, and overriding them is `trd engine close` from a
+  terminal.
+- **Too old is refused.** A command that waited over 30 minutes in the queue is
+  never placed late. Send it again.
+
 ## What it deliberately will not do
 
-**There is no order placement.** The engines trade simulation accounts, and
-entries and exits stay with the rules. The bot changes what is *watched*; it does
-not decide what is *traded*.
+Paper engines take no orders from chat: entries and exits stay with the rules.
+The engine's own live trades are not touched from chat either.
 
 ## When it does not answer
 

@@ -587,11 +587,16 @@ The feed above is one-way. `trd bot serve` makes the same bot two-way, so
 /book                 the open book and the scorecard, as last published
 /report               per-strategy expectancy
 /engines              which engines this bot drives
+/live                 the live engine now: 🤖 ENGINE vs 🧑 HUMAN (reads live.json)
+/buy AMD              live HUMAN-slot buy (queued; you approve in the broker app)
+/sell AMD             live HUMAN-slot sell (human slots only)
 ```
 
-There is deliberately no order placement. The engines trade simulation accounts
-and entries and exits stay with the rules; chat changes what is *eligible* to be
-traded, never what is traded.
+The paper engines take no orders from chat. On the live engine, `/buy` and `/sell`
+reach **human slots only** (SB-2105). Each queues a command that the live home's
+drain applies as `trd engine human buy` / `trd engine close`. The runner places the
+resulting intent and the broker app's trade approval is the per-order gate. See
+[docs/telegram-bot.md](../../docs/telegram-bot.md).
 
 ### Where commands are typed, and by whom
 
