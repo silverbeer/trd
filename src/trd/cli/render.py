@@ -4242,6 +4242,14 @@ def alloc_view_renderables(view: AllocView) -> list[RenderableType]:
                 f"{row.next_date:%Y-%m-%d}" if row.next_date else "—",
             )
         out.append(pt)
+        for row in view.paced:
+            if row.offset:
+                out.append(
+                    Text.from_markup(
+                        f"[dim]{row.symbol}: {fmt_money(row.offset)} bought before it was "
+                        "re-paced counts as done; the instalments spread the rest.[/dim]"
+                    )
+                )
     if view.progress:
         out.append(sched)
         if view.plan.scheduled != view.plan.capital:

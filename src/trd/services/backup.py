@@ -28,7 +28,7 @@ from trd.errors import TrdError
 from trd.models import EngineMode, SizingMode
 from trd.repos.engine import DEFAULT_EARNINGS_BLACKOUT_DAYS
 
-BACKUP_VERSION = 14
+BACKUP_VERSION = 15
 # v1 predates exit triggers and the engine; v2 keyed engine signals by bar date and
 # dropped the engine config fields added after it; v3 predates the point-in-time
 # earnings archive; v4 predates recorded income; v5 predates live-engine order
@@ -54,8 +54,10 @@ BACKUP_VERSION = 14
 # bridge (SB-1445) — old code would restore a live engine that waits out T+1 on
 # every refill its owner set spare cash aside to cover. v13: human slots (SB-1742)
 # — old code would restore human positions as engine trades with no sleeve, their
-# cash spent from the engine's ledger and their let-run flags gone.
-SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+# cash spent from the engine's ledger and their let-run flags gone. v15: a paced
+# target's offset (SB-2166) — old code would restore a re-paced target as pacing
+# its whole earmark again, its earlier buys read as months ahead.
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 
 
 class BackupStats(BaseModel):
@@ -515,9 +517,10 @@ def export_data(conn: duckdb.DuckDBPyConnection) -> dict:
                         "label": t[2],
                         "pace_months": t[3],
                         "pace_start": t[4].isoformat() if t[4] else None,
+                        "pace_offset": str(t[5]) if t[5] is not None else None,
                     }
                     for t in rows(
-                        "SELECT symbol, weight, label, pace_months, pace_start "
+                        "SELECT symbol, weight, label, pace_months, pace_start, pace_offset "
                         f"FROM alloc_target WHERE plan_id={r[1]}"
                     )
                 ],
@@ -806,8 +809,8 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
         for t in plan.get("targets", []):
             conn.execute(
                 """INSERT INTO alloc_target (plan_id, symbol, weight, label, pace_months,
-                                            pace_start)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                                            pace_start, pace_offset)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 [
                     row[0],
                     t["symbol"],
@@ -815,6 +818,7 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
                     t.get("label"),
                     t.get("pace_months"),  # v9; absent = an ordinary target
                     date.fromisoformat(t["pace_start"]) if t.get("pace_start") else None,
+                    _dec(t["pace_offset"]) if t.get("pace_offset") else None,  # v15
                 ],
             )
         for m in plan.get("milestones", []):

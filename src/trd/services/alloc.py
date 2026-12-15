@@ -230,13 +230,22 @@ class AllocService:
         now: datetime | None = None,
         cash_yield: CashYield | None = None,
         clear_cash_yield: bool = False,
+        pace_remaining: list[str] | None = None,
     ) -> AllocPlan:
+        """`pace_remaining` names paced targets whose instalments spread only what
+        is left of the earmark: what is already bought of each is recorded now as
+        its offset (SB-2166), so later buys never move it."""
         plan = self.get(account_name)
         if cash_yield is not None and clear_cash_yield:
             raise TrdError("Pass a cash yield or --no-cash-yield, not both.")
         if cash_yield is not None:
             validate_cash_yield(cash_yield)
         new_targets = targets if targets is not None else plan.targets
+        if pace_remaining:
+            targets = self._pace_remaining(
+                plan, new_targets, pace_remaining, capital if capital is not None else plan.capital
+            )
+            new_targets = targets
         validate_plan(
             capital if capital is not None else plan.capital,
             new_targets,
@@ -403,6 +412,38 @@ class AllocService:
             )
         return view
 
+    def _pace_remaining(
+        self,
+        plan: AllocPlan,
+        targets: list[AllocTarget],
+        symbols: list[str],
+        capital: Decimal,
+    ) -> list[AllocTarget]:
+        by_symbol = {t.symbol: t for t in targets}
+        for symbol in symbols:
+            t = by_symbol.get(symbol)
+            if t is None:
+                raise TrdError(f"--pace-remaining {symbol}: not a target in this plan.")
+            if not t.paced:
+                raise TrdError(
+                    f"--pace-remaining {symbol}: not paced. Pass --pace {symbol}=MONTHS with it."
+                )
+        bought = self._net_invested(plan, symbols)
+        out = []
+        for t in targets:
+            if t.symbol not in symbols:
+                out.append(t)
+                continue
+            offset = max(Decimal(0), bought[t.symbol]).quantize(CENT)
+            earmark = (capital * t.weight / 100).quantize(CENT)
+            if offset > earmark:
+                raise TrdError(
+                    f"--pace-remaining {t.symbol}: {offset:,.2f} is already bought, more than "
+                    f"its earmark of {earmark:,.2f} — there is nothing left to pace."
+                )
+            out.append(t.model_copy(update={"pace_offset": offset}))
+        return out
+
     def _net_invested(self, plan: AllocPlan, symbols: list[str]) -> dict[str, Decimal]:
         """Net dollars put into each symbol: buys + fees - sale proceeds net of fees."""
         ids = {}
@@ -539,7 +580,9 @@ def _cash_yield_text(cash_yield: CashYield) -> str:
 def _targets_text(targets: list[AllocTarget]) -> str:
     return " ".join(
         f"{t.symbol}={t.weight.normalize():f}"
-        + (f" (over {t.pace_months} months from {t.pace_start})" if t.paced else "")
+        + (f" (over {t.pace_months} months from {t.pace_start}" if t.paced else "")
+        + (f", {t.pace_offset:,.2f} already bought" if t.paced and t.pace_offset else "")
+        + (")" if t.paced else "")
         for t in targets
     )
 
@@ -732,7 +775,10 @@ def paced_rows(
             continue
         assert t.pace_months is not None and t.pace_start is not None
         earmark = (plan.capital * t.weight / 100).quantize(CENT)
-        steps = instalments(earmark, t.pace_months, t.pace_start)
+        # SB-2166: a re-paced target spreads only what was left, and counts what
+        # was already bought as done on day one.
+        offset = min(t.pace_offset or Decimal(0), earmark)
+        steps = instalments(earmark - offset, t.pace_months, t.pace_start)
         due = [amt for d, amt in steps if d <= today]
         p = by_symbol.get(t.symbol)
         out.append(
@@ -745,7 +791,8 @@ def paced_rows(
                 start=t.pace_start,
                 instalment=steps[0][1],
                 instalments_due=len(due),
-                due_to_date=sum(due, Decimal(0)),
+                offset=offset,
+                due_to_date=offset + sum(due, Decimal(0)),
                 invested=net_invested.get(t.symbol, Decimal(0)),
                 next_date=next((d for d, _ in steps if d > today), None),
                 quantity=p.quantity if p else Decimal(0),

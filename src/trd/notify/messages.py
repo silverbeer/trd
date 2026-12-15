@@ -1603,7 +1603,10 @@ def alloc_report_message(report: AllocReport) -> str:
         if "pts = percentage points" not in glossary:
             glossary.insert(0, "pts = percentage points")
     for p in view.paced:
-        done = min(p.months, int((p.invested + Decimal(1)) / p.instalment)) if p.instalment else 0
+        # Buys made before a --pace-remaining re-pace are its offset, not
+        # instalments of the new schedule (SB-2166).
+        since = max(Decimal(0), p.invested - p.offset)
+        done = min(p.months, int((since + Decimal(1)) / p.instalment)) if p.instalment else 0
         progress = f"{done} of {p.months} buys done"
         if p.behind:
             lines.append(f"🚀 {_h(p.symbol)}: {progress} · buy {_usd(p.behind, cents=True)} now")

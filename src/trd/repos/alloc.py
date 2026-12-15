@@ -104,9 +104,16 @@ class AllocRepo:
 
     def targets(self, plan_id: int) -> list[AllocTarget]:
         return [
-            AllocTarget(symbol=r[0], weight=r[1], label=r[2], pace_months=r[3], pace_start=r[4])
+            AllocTarget(
+                symbol=r[0],
+                weight=r[1],
+                label=r[2],
+                pace_months=r[3],
+                pace_start=r[4],
+                pace_offset=r[5],
+            )
             for r in self.conn.execute(
-                """SELECT symbol, weight, label, pace_months, pace_start
+                """SELECT symbol, weight, label, pace_months, pace_start, pace_offset
                    FROM alloc_target WHERE plan_id = ?
                    ORDER BY weight DESC, symbol""",
                 [plan_id],
@@ -118,9 +125,9 @@ class AllocRepo:
         for t in targets:
             self.conn.execute(
                 """INSERT INTO alloc_target (plan_id, symbol, weight, label, pace_months,
-                                            pace_start)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                [plan_id, t.symbol, t.weight, t.label, t.pace_months, t.pace_start],
+                                            pace_start, pace_offset)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [plan_id, t.symbol, t.weight, t.label, t.pace_months, t.pace_start, t.pace_offset],
             )
 
     def cash_yield(self, plan_id: int) -> CashYield | None:

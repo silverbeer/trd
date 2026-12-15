@@ -99,6 +99,10 @@ class AllocTarget(BaseModel):
     # tranches. None = an ordinary target the tranches fill.
     pace_months: int | None = None
     pace_start: date | None = None
+    # PACE THE REMAINDER (SB-2166): already bought when the target was re-paced
+    # with --pace-remaining. The instalments spread (earmark - offset) and the
+    # schedule counts the offset as bought on day one. None = the whole earmark.
+    pace_offset: Decimal | None = None
 
     @property
     def paced(self) -> bool:
@@ -224,6 +228,7 @@ class PacedRow(BaseModel):
     start: date
     instalment: Decimal
     instalments_due: int  # instalment dates on or before today
+    offset: Decimal = Decimal(0)  # bought before a --pace-remaining re-pace (SB-2166)
     due_to_date: Decimal
     invested: Decimal
     next_date: date | None = None  # next instalment after today; None once all are past

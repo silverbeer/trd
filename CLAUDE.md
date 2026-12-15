@@ -152,6 +152,12 @@ trd alloc propose [--amount X | --milestone N] [--mode underweight|target] [--se
                                       # underweight: fill the gaps below (sleeve + D) x weight,
                                       # overweight funds get nothing; leftover split by weight
 trd alloc edit|history · trd alloc milestone postpone|cancel|resume|note N
+                                      # edit --pace SYM=N --pace-remaining (SB-2166, migration
+                                      # 039): spread only what is LEFT of the earmark; what is
+                                      # already bought is stored as pace_offset and counts as done
+                                      # on day one, so a re-weighted paced target keeps buying
+                                      # monthly instead of reading months ahead. Plain --pace
+                                      # clears the offset. Backup v15
 trd alloc compare [-a NAME=LABEL ...] [--month YYYY-MM] [--since ISO] [--notify] [--json]
                                       # monthly head-to-head (SB-1420): retirement accounts vs each
                                       # other, the S&P 500 and a 60/40 (SPY/AGG) mix, AFTER fees.
