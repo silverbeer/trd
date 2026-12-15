@@ -5541,7 +5541,13 @@ def _apply_pace(
             raise
         t = by_symbol[symbol]
         by_symbol[symbol] = t.model_copy(
-            update={"pace_months": n or None, "pace_start": start if n else None}
+            # A plain re-pace spreads the whole earmark again: --pace-remaining
+            # sets a fresh offset after this (SB-2166).
+            update={
+                "pace_months": n or None,
+                "pace_start": start if n else None,
+                "pace_offset": None,
+            }
         )
     return [by_symbol[t.symbol] for t in targets]
 
@@ -5674,6 +5680,14 @@ def alloc_edit(
     target: TargetOpt = None,
     pace: PaceOpt = None,
     pace_start: PaceStartOpt = None,
+    pace_remaining: Annotated[
+        bool,
+        typer.Option(
+            "--pace-remaining",
+            help="With --pace: spread only what is LEFT of each named target's earmark. "
+            "What is already bought is recorded now and counted as done on day one.",
+        ),
+    ] = False,
     capital: Annotated[str | None, typer.Option("--capital")] = None,
     drift: Annotated[str | None, typer.Option("--drift")] = None,
     name: Annotated[str | None, typer.Option("--name")] = None,
@@ -5689,9 +5703,22 @@ def alloc_edit(
     threshold, name or cash yield. Every change is kept in 'trd alloc history'.
 
     --target replaces every target, so restate --pace with it; --pace alone
-    re-paces the targets the plan already has. --cash-yield alone updates the
-    rate on the fund already stated, dated today unless --cash-yield-as-of."""
+    re-paces the targets the plan already has. --pace-remaining with --pace
+    spreads only what is left of those targets' earmarks (a re-weighted target
+    keeps buying monthly instead of reading as months ahead). --cash-yield alone
+    updates the rate on the fund already stated, dated today unless
+    --cash-yield-as-of."""
     service = _alloc_service()
+    if pace_remaining and not pace:
+        _fail(
+            TrdError("--pace-remaining goes with --pace SYMBOL=MONTHS: it says which to re-pace.")
+        )
+        return
+    remaining = [
+        item.split("=", 1)[0].strip().upper()
+        for item in (pace or [])
+        if pace_remaining and "=" in item and item.split("=", 1)[1].strip() not in ("0", "")
+    ]
     try:
         name_ = account or service.default_account()
         targets = _parse_targets(target)
@@ -5715,11 +5742,18 @@ def alloc_edit(
             note=note,
             cash_yield=new_yield,
             clear_cash_yield=no_cash_yield,
+            pace_remaining=remaining or None,
         )
     except TrdError as exc:
         _fail(exc)
         return
     console.print(f"Updated [bold]{plan.name}[/bold].")
+    for t in plan.targets:
+        if t.symbol in remaining and t.pace_offset is not None:
+            console.print(
+                f"  {t.symbol}: {fmt_money(t.pace_offset)} already bought; the rest over "
+                f"{t.pace_months} months from {t.pace_start}."
+            )
 
 
 @alloc_app.command("schedule")

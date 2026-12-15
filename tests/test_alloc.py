@@ -317,7 +317,7 @@ def test_deposits_and_the_plan_survive_backup_and_restore(conn, provider, ira, t
     ira.schedule(IRA, START, D(60000), D(10000), 3, 4)
     ira.cancel(IRA, 4)
     data = json.loads(json.dumps(export_data(conn)))
-    assert data["version"] == 14
+    assert data["version"] == 15
 
     from trd.db.connection import connect
 
@@ -910,6 +910,123 @@ def test_cli_pace_re_paces_existing_targets(cli_env: FakeProvider) -> None:
     assert "SPCX=3 (over 24 months from 2026-10-26)" in r.output
     r = runner.invoke(app, ["alloc", "edit", "--pace", "IVV=x"])
     assert r.exit_code != 0
+
+
+# ------------------------------------------------ pace the remainder (SB-2166)
+
+SPLIT = [
+    *MOONSHOT[:4],
+    AllocTarget(symbol="SPCX", weight=D("1.5"), pace_months=24, pace_start=START),
+    AllocTarget(symbol="ANT", weight=D("1.5"), pace_months=22, pace_start=date(2026, 12, 26)),
+    MOONSHOT[5],
+]
+
+
+@pytest.fixture
+def split(conn, provider, moonshot) -> AllocService:
+    """Two SPCX instalments bought at the old 3% size, then the weight split."""
+    provider.add_symbol("ANT", price="120", prev_close="120")
+    buy(conn, provider, "SPCX", "1", "125")
+    buy(conn, provider, "SPCX", "1", "125")
+    moonshot.edit(IRA, targets=SPLIT)
+    return moonshot
+
+
+def test_a_re_weighted_target_without_an_offset_reads_as_months_ahead(conn, provider, split):
+    """The SB-1388 rule, kept for a plain --pace: the bug this ticket answers."""
+    spcx = next(p for p in split.view(IRA, today=date(2026, 12, 26)).paced if p.symbol == "SPCX")
+    assert (spcx.instalment, spcx.due_to_date, spcx.invested) == (D("62.50"), D("187.50"), D(250))
+    assert spcx.behind == 0
+
+
+def test_pace_remaining_spreads_only_what_is_left(conn, provider, split) -> None:
+    plan = split.edit(IRA, pace_remaining=["SPCX"])
+    spcx = next(t for t in plan.targets if t.symbol == "SPCX")
+    assert spcx.pace_offset == D("250.00")
+    rows = {p.symbol: p for p in split.view(IRA, today=START).paced}
+    # (1,500 - 250) / 24, the first due on START: offset + one instalment
+    assert (rows["SPCX"].offset, rows["SPCX"].instalment) == (D("250.00"), D("52.08"))
+    assert (rows["SPCX"].due_to_date, rows["SPCX"].behind) == (D("302.08"), D("52.08"))
+    assert rows["SPCX"].reserved == D("1250.00")
+    assert rows["ANT"].offset == 0 and rows["ANT"].instalment == D("68.18")
+
+
+def test_a_later_buy_never_moves_the_offset(conn, provider, split) -> None:
+    split.edit(IRA, pace_remaining=["SPCX"])
+    buy(conn, provider, "SPCX", "1", "52.08")
+    spcx = next(p for p in split.view(IRA, today=START).paced if p.symbol == "SPCX")
+    assert (spcx.offset, spcx.behind) == (D("250.00"), 0)
+
+
+def test_the_proposal_lists_both_paced_buys(conn, provider, split) -> None:
+    split.edit(IRA, pace_remaining=["SPCX"])
+    p = split.proposal(IRA, mode="target", today=date(2026, 12, 26))
+    due = {leg.symbol: leg.amount for leg in p.paced_due}
+    assert due == {"SPCX": D("156.24"), "ANT": D("68.18")}
+
+
+def test_the_report_counts_buys_from_the_re_pace(conn, provider, split) -> None:
+    from trd.notify.messages import alloc_report_message
+
+    split.edit(IRA, pace_remaining=["SPCX"])
+    text = alloc_report_message(AllocReportService(split).report(IRA, today=START))
+    assert "🚀 SPCX: 0 of 24 buys done · buy $52.08 now" in text
+
+
+def test_pace_remaining_is_refused_past_the_earmark_and_on_an_unpaced_target(
+    conn, provider, split
+) -> None:
+    with pytest.raises(TrdError, match="not paced"):
+        split.edit(IRA, pace_remaining=["IVV"])
+    with pytest.raises(TrdError, match="not a target"):
+        split.edit(IRA, pace_remaining=["NVDA"])
+    buy(conn, provider, "SPCX", "10", "150")
+    with pytest.raises(TrdError, match="nothing left to pace"):
+        split.edit(IRA, pace_remaining=["SPCX"])
+
+
+def test_a_plain_re_pace_clears_the_offset_and_it_survives_backup(
+    conn, provider, split, tmp_path
+) -> None:
+    from trd.db.connection import connect
+
+    split.edit(IRA, pace_remaining=["SPCX"])
+    data = json.loads(json.dumps(export_data(conn)))
+    fresh = connect(tmp_path / "restored.duckdb")
+    restore_data(fresh, data)
+    restored = next(t for t in AllocService(fresh, provider).get(IRA).targets if t.symbol == "SPCX")
+    assert restored.pace_offset == D("250.00")
+    split.edit(IRA, pace_remaining=None, targets=SPLIT)  # SPLIT carries no offset
+    spcx = next(t for t in split.get(IRA).targets if t.symbol == "SPCX")
+    assert spcx.pace_offset is None
+
+
+def test_cli_pace_remaining(cli_env: FakeProvider) -> None:
+    for symbol, price in [("IVV", "600"), ("IXUS", "80"), ("QQQM", "250"), ("SMH", "300")]:
+        cli_env.add_symbol(symbol, price=price, prev_close=price)
+    cli_env.add_symbol("SPCX", price="125", prev_close="125")
+    assert runner.invoke(app, ["init"]).exit_code == 0
+    assert runner.invoke(app, ["account", "add", IRA]).exit_code == 0
+    targets = [x for t in MOONSHOT for x in ("-t", f"{t.symbol}={t.weight}")]
+    r = runner.invoke(app, ["alloc", "set", "-a", IRA, "--capital", "100000", *targets])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(app, ["buy", "SPCX", "2", "--price", "125", "--account", IRA])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(app, ["alloc", "edit", "--pace-remaining"])
+    assert r.exit_code != 0 and "goes with --pace" in r.output
+    r = runner.invoke(
+        app,
+        ["alloc", "edit", "--pace", "SPCX=24", "--pace-start", "2026-10-26", "--pace-remaining"],
+    )
+    assert r.exit_code == 0, r.output
+    assert "SPCX: 250.00 already bought" in r.output.replace("$", "")
+    r = runner.invoke(app, ["alloc", "history"])
+    assert "250.00 already bought" in " ".join(r.output.split())
+    r = runner.invoke(app, ["alloc", "edit", "--pace", "SPCX=24", "--pace-start", "2026-10-26"])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(app, ["alloc", "show", "--json"])
+    spcx = next(t for t in json.loads(r.output)["plan"]["targets"] if t["symbol"] == "SPCX")
+    assert spcx["pace_offset"] is None
 
 
 # ------------------------------------------------------------ cash yield (SB-1417)
