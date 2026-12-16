@@ -971,7 +971,10 @@ class EngineGuardRepo:
         return found
 
 
-_HUMAN_COLS = "account_id, slots, capital, bridge, max_loss, halted, halt_reason, halted_at"
+_HUMAN_COLS = (
+    "account_id, slots, capital, bridge, max_loss, halted, halt_reason, halted_at, "
+    "stop_pct, target_pct"
+)
 
 
 class EngineHumanRepo:
@@ -999,6 +1002,8 @@ class EngineHumanRepo:
             human.halted,
             human.halt_reason,
             human.halted_at,
+            human.stop_pct,
+            human.target_pct,
             at,
         ]
         if self.get(human.account_id) is None:
@@ -1006,8 +1011,8 @@ class EngineHumanRepo:
                 """
                 INSERT INTO engine_human
                     (slots, capital, bridge, max_loss, halted, halt_reason, halted_at,
-                     updated_at, account_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     stop_pct, target_pct, updated_at, account_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [*values, human.account_id],
             )
@@ -1016,7 +1021,8 @@ class EngineHumanRepo:
                 """
                 UPDATE engine_human
                 SET slots = ?, capital = ?, bridge = ?, max_loss = ?, halted = ?,
-                    halt_reason = ?, halted_at = ?, updated_at = ?
+                    halt_reason = ?, halted_at = ?, stop_pct = ?, target_pct = ?,
+                    updated_at = ?
                 WHERE account_id = ?
                 """,
                 [*values, human.account_id],

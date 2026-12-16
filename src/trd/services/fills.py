@@ -40,10 +40,16 @@ from trd.models import (
     Side,
     UnmatchedBrokerItem,
     intent_expiry_cutoff,
+    is_human,
 )
 from trd.repos import AccountRepo, TransactionRepo
-from trd.repos.engine import EngineConfigRepo, EnginePositionRepo, OrderIntentRepo
-from trd.services.engine import entry_levels
+from trd.repos.engine import (
+    EngineConfigRepo,
+    EngineHumanRepo,
+    EnginePositionRepo,
+    OrderIntentRepo,
+)
+from trd.services.engine import entry_levels, percent_levels
 from trd.services.guard import GuardService
 
 # Order states the broker will not move again with nothing filled.
@@ -58,6 +64,7 @@ class FillIngestService:
         self.configs = EngineConfigRepo(conn)
         self.positions = EnginePositionRepo(conn)
         self.intents = OrderIntentRepo(conn)
+        self.humans = EngineHumanRepo(conn)
 
     def _live(self) -> tuple[EngineConfig, Account]:
         return live_engine(
@@ -327,6 +334,12 @@ class FillIngestService:
             # Re-derived from the price actually paid, the same way a paper fill
             # derives them from the bar it fills at — live R is measured from here.
             stop, target = entry_levels(price, intent.atr_at_entry, config.exit_params)
+            if is_human(intent.strategy):
+                # The human sleeve's percent exits (SB-2189), off the price paid.
+                # Read at the fill: a buy and its fill are minutes apart.
+                sleeve = self.humans.get(account.id)
+                if sleeve is not None and (pct := sleeve.percent_exits()) is not None:
+                    stop, target = percent_levels(price, *pct)
             position = self.positions.open(
                 account_id=account.id,
                 instrument_id=instrument.id,

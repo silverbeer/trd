@@ -507,6 +507,17 @@ class EngineHuman(BaseModel):
     halted: bool = False
     halt_reason: str | None = None
     halted_at: datetime | None = None
+    # Percent exits (SB-2189): both set = a human buy's stop/target sit this many
+    # percent below/above the fill. None = the engine's ATR plan.
+    stop_pct: Decimal | None = None
+    target_pct: Decimal | None = None
+
+    def percent_exits(self) -> tuple[Decimal, Decimal] | None:
+        """(stop %, target %) when both are set — a method, not a property: both
+        fields are already in --json."""
+        if self.stop_pct is None or self.target_pct is None:
+            return None
+        return self.stop_pct, self.target_pct
 
     @computed_field  # type: ignore[prop-decorator]
     @property

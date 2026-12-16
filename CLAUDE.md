@@ -483,6 +483,15 @@ trd engine close SYM [--reason TEXT] [--rm] [--notify] [--json]
                                       # and replay error; money totals keep it
 trd engine human [--json]             # HUMAN SLOTS on the live engine (SB-1742, migration 037):
 trd engine human set --slots N --capital C [--bridge N | --no-bridge] [--max-loss D]
+                      [--stop-pct P --target-pct Q | --atr-exits]
+                                      # percent exits (SB-2189, migration 040): the NEXT
+                                      # human buys stop P% below / take profit Q% above
+                                      # the FILL (quick in-and-out bounce picks) instead of
+                                      # the engine's ATR plan; the engine's slots never
+                                      # read them; open positions keep their levels.
+                                      # --atr-exits goes back. 'trd engine human' shows the
+                                      # exits and a scorecard of CLOSED human trades (W/L,
+                                      # avg win/loss, net $). Backup v16
 trd engine human buy SYM [--note T] [--limit P] [--notify]   # you pick the ENTRY, the engine runs the EXIT
 trd engine human run SYM [--off]      # let it run: skip target + time exit (stop/trail/indicator stay)
 trd engine human resume               # lift the human loss-stop halt

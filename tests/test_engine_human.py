@@ -458,7 +458,7 @@ def test_backup_round_trips_the_sleeve_and_let_run(tmp_path: Path, engine, human
     human.set(MONDAY, bridge=D("250"))
 
     data = export_data(conn)
-    assert data["version"] == 15
+    assert data["version"] == 16
     fresh = connect(tmp_path / "fresh.duckdb")
     restore_data(fresh, data)
 
@@ -617,3 +617,166 @@ def test_status_counts_engine_slots_only(engine, human, conn, provider):
     status = engine.status()
     assert status.open_positions == 0 and status.human_positions == 1
     assert status.capacity == status.max_positions
+
+
+# ------------------------------------------------------- percent exits (SB-2189)
+
+
+def test_percent_exits_set_the_buy_levels_off_the_price_seen(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    view = human.set(MONDAY, stop_pct=D("3"), target_pct=D("3"))
+    assert view.sleeve is not None and view.sleeve.percent_exits() == (D("3"), D("3"))
+
+    intent = human.buy("AAA", MONDAY).intent.intent
+
+    assert intent.stop_price == intent.ref_price * D("0.97")
+    assert intent.target_price == intent.ref_price * D("1.03")
+    # Sized as before: one slot's dollars, whatever the stop.
+    assert D("4990") < intent.notional <= D("5000")
+    assert intent.atr_at_entry is not None
+
+
+def test_percent_exits_are_re_derived_from_the_fill(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    human.set(MONDAY, stop_pct=D("3"), target_pct=D("4.5"))
+
+    _, position = _bought(engine, human, conn, "AAA", price="100")
+
+    assert position.stop_price == D("97")
+    assert position.target_price == D("104.5")
+    assert position.r_multiple_at(D("97")) == D("-1")
+
+
+def test_an_engine_fill_keeps_the_atr_plan(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA", "BBB")
+    human.set(MONDAY, stop_pct=D("3"), target_pct=D("3"))
+    account = engine.account()
+    instrument = InstrumentRepo(conn).get_by_symbol("BBB")
+    assert instrument is not None
+    intent = OrderIntentRepo(conn).insert(
+        account_id=account.id,
+        instrument_id=instrument.id,
+        side=Side.BUY,
+        quantity=D("10"),
+        ref_price=D("100"),
+        reason="momentum",
+        strategy="momentum",
+        created_at=MONDAY,
+        stop_price=D("90"),
+        target_price=D("120"),
+        atr_at_entry=D("5"),
+    )
+
+    FillIngestService(conn).ingest(_snap([_order(intent, "BBB", price="100")]), FILLED)
+
+    (position,) = [
+        p for p, i in EnginePositionRepo(conn).list_open(account.id) if i.symbol == "BBB"
+    ]
+    mult = D(str(engine.config().exit_params.get("stop_atr_mult", 2.0)))
+    assert position.stop_price == D("100") - D("5") * mult
+
+
+def test_atr_exits_clears_the_percents_for_the_next_buy(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    human.set(MONDAY, stop_pct=D("3"), target_pct=D("3"))
+    # Changing one percent keeps the other.
+    view = human.set(MONDAY, target_pct=D("5"))
+    assert view.sleeve is not None and view.sleeve.percent_exits() == (D("3"), D("5"))
+    # Other settings leave them alone.
+    view = human.set(MONDAY, slots=3)
+    assert view.sleeve is not None and view.sleeve.percent_exits() == (D("3"), D("5"))
+
+    view = human.set(MONDAY, atr_exits=True)
+
+    assert view.sleeve is not None and view.sleeve.percent_exits() is None
+    intent = human.buy("AAA", MONDAY).intent.intent
+    assert intent.atr_at_entry is not None
+    mult = D(str(engine.config().exit_params.get("stop_atr_mult", 2.0)))
+    expected = intent.ref_price - intent.atr_at_entry * mult
+    assert intent.stop_price is not None and abs(intent.stop_price - expected) < D("0.000001")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"stop_pct": D("3")}, "both --stop-pct and --target-pct"),
+        ({"target_pct": D("3")}, "both --stop-pct and --target-pct"),
+        ({"stop_pct": D("0"), "target_pct": D("3")}, "--stop-pct must be"),
+        ({"stop_pct": D("50"), "target_pct": D("3")}, "--stop-pct must be"),
+        ({"stop_pct": D("3"), "target_pct": D("101")}, "--target-pct must be"),
+        ({"stop_pct": D("3"), "target_pct": D("3"), "atr_exits": True}, "give it alone"),
+    ],
+)
+def test_percent_exits_are_validated(engine, human, conn, provider, kwargs, message):
+    _sleeve(engine, human, conn, provider, "AAA")
+    with pytest.raises(TrdError, match=message):
+        human.set(MONDAY, **kwargs)
+    sleeve = engine.humans.get(engine.account().id)
+    assert sleeve is not None and sleeve.percent_exits() is None
+
+
+def test_the_scorecard_counts_closed_human_trades_only(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    human.set(MONDAY, stop_pct=D("3"), target_pct=D("3"))
+    assert human.view().scorecard.trades == 0
+
+    _, position = _bought(engine, human, conn, "AAA", price="100")
+    provider.add_symbol("AAA", price="96")
+    result = engine.scan(at=FILLED + timedelta(minutes=5))
+    (sell,) = [r.intent for r in result.intents if r.intent.side == Side.SELL]
+    assert sell.rule == "stop"
+    # Open positions are not in it.
+    assert human.view().scorecard.trades == 0
+
+    FillIngestService(conn).ingest(
+        _snap([_order(sell, "AAA", price="96.50", order_id="ord-2")]),
+        FILLED + timedelta(minutes=6),
+    )
+
+    card = human.view().scorecard
+    assert (card.trades, card.wins, card.losses) == (1, 0, 1)
+    assert card.avg_loss == ((D("96.50") - D("100")) * position.quantity).quantize(D("0.01"))
+    assert card.net == card.lost and card.win_rate == D("0.0")
+
+
+def test_backup_round_trips_the_percent_exits(tmp_path: Path, engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    human.set(MONDAY, stop_pct=D("2.5"), target_pct=D("3"))
+
+    fresh = connect(tmp_path / "fresh.duckdb")
+    restore_data(fresh, export_data(conn))
+
+    restored = EngineService(fresh, provider)
+    sleeve = restored.humans.get(restored.account().id)
+    assert sleeve is not None and sleeve.percent_exits() == (D("2.5"), D("3"))
+
+
+def test_cli_human_set_percent_exits(cli_env: FakeProvider):
+    assert runner.invoke(app, ["init"]).exit_code == 0
+    cli_env.add_symbol("AAA", price="205")
+    created = runner.invoke(
+        app,
+        [
+            *("engine", "init", "--live", "--account", "brokerage"),
+            *("--capital", "5000", "--symbols", "AAA"),
+        ],
+    )
+    assert created.exit_code == 0, created.output
+    base = ["engine", "human", "set", "--slots", "2", "--capital", "40"]
+    assert runner.invoke(app, base).exit_code == 0
+
+    result = runner.invoke(
+        app, ["engine", "human", "set", "--stop-pct", "3", "--target-pct", "3", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    doc = json.loads(result.output)
+    assert D(doc["sleeve"]["stop_pct"]) == D("3") and D(doc["sleeve"]["target_pct"]) == D("3")
+    assert doc["scorecard"]["trades"] == 0
+
+    shown = runner.invoke(app, ["engine", "human"])
+    assert shown.exit_code == 0, shown.output
+    text = " ".join(shown.output.split())
+    assert "stop -3% · target +3%" in text and "Scorecard" in text
+
+    half = runner.invoke(app, ["engine", "human", "set", "--atr-exits", "--stop-pct", "2"])
+    assert half.exit_code == 1 and "give it alone" in half.output
