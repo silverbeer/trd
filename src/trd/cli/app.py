@@ -5115,9 +5115,36 @@ def engine_human_set(
             "human BUYS only; exits keep running.",
         ),
     ] = None,
+    stop_pct: Annotated[
+        str | None,
+        typer.Option(
+            "--stop-pct",
+            help="Percent exits: the next human buys stop this many percent below the "
+            "fill (with --target-pct). The engine's slots are untouched.",
+        ),
+    ] = None,
+    target_pct: Annotated[
+        str | None,
+        typer.Option(
+            "--target-pct",
+            help="Percent exits: the next human buys take profit this many percent above "
+            "the fill (with --stop-pct).",
+        ),
+    ] = None,
+    atr_exits: Annotated[
+        bool,
+        typer.Option(
+            "--atr-exits",
+            help="Clear the percent exits: the next human buys use the engine's ATR plan.",
+        ),
+    ] = False,
     as_json: JsonOpt = False,
 ) -> None:
-    """Create or change the human sleeve. Only what you pass changes."""
+    """Create or change the human sleeve. Only what you pass changes.
+
+    Percent exits (--stop-pct 3 --target-pct 3) reach the NEXT human buys; a
+    position already open keeps the stop and target it was opened with.
+    """
     _use_json(as_json)
     service = _human_service()
     try:
@@ -5128,6 +5155,9 @@ def engine_human_set(
             bridge=_decimal_opt(bridge, "--bridge"),
             no_bridge=no_bridge,
             max_loss=_decimal_opt(max_loss, "--max-loss"),
+            stop_pct=_decimal_opt(stop_pct, "--stop-pct"),
+            target_pct=_decimal_opt(target_pct, "--target-pct"),
+            atr_exits=atr_exits,
         )
     except TrdError as exc:
         _fail(exc)

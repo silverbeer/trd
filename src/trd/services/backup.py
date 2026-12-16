@@ -28,7 +28,7 @@ from trd.errors import TrdError
 from trd.models import EngineMode, SizingMode
 from trd.repos.engine import DEFAULT_EARNINGS_BLACKOUT_DAYS
 
-BACKUP_VERSION = 15
+BACKUP_VERSION = 16
 # v1 predates exit triggers and the engine; v2 keyed engine signals by bar date and
 # dropped the engine config fields added after it; v3 predates the point-in-time
 # earnings archive; v4 predates recorded income; v5 predates live-engine order
@@ -56,8 +56,10 @@ BACKUP_VERSION = 15
 # — old code would restore human positions as engine trades with no sleeve, their
 # cash spent from the engine's ledger and their let-run flags gone. v15: a paced
 # target's offset (SB-2166) — old code would restore a re-paced target as pacing
-# its whole earmark again, its earlier buys read as months ahead.
-SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+# its whole earmark again, its earlier buys read as months ahead. v16: the human
+# sleeve's percent exits (SB-2189) — old code would restore it on the ATR plan, and
+# the next pick would hold for days where its owner asked for a quick exit.
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 
 
 class BackupStats(BaseModel):
@@ -430,11 +432,13 @@ def export_data(conn: duckdb.DuckDBPyConnection) -> dict:
             "halted": bool(r[5]),
             "halt_reason": r[6],
             "halted_at": _iso(r[7]),
+            "stop_pct": str(r[8]) if r[8] is not None else None,
+            "target_pct": str(r[9]) if r[9] is not None else None,
         }
         for r in rows(
             """
             SELECT a.name, h.slots, h.capital, h.bridge, h.max_loss, h.halted,
-                   h.halt_reason, h.halted_at
+                   h.halt_reason, h.halted_at, h.stop_pct, h.target_pct
             FROM engine_human h JOIN account_named a ON a.id = h.account_id
             ORDER BY a.name
             """
@@ -1082,8 +1086,8 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
         conn.execute(
             """INSERT INTO engine_human
                  (account_id, slots, capital, bridge, max_loss, halted, halt_reason,
-                  halted_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                  halted_at, stop_pct, target_pct, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 account_id[human["account"]],
                 human["slots"],
@@ -1093,6 +1097,8 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
                 bool(human.get("halted")),
                 human.get("halt_reason"),
                 _stamp_or_none(human.get("halted_at")),
+                _dec(human.get("stop_pct")),  # v16; older = the ATR plan
+                _dec(human.get("target_pct")),
                 datetime.now(),
             ],
         )

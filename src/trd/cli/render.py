@@ -4505,16 +4505,36 @@ def human_renderables(view: HumanView) -> list[RenderableType]:
             ("unsettled", fmt_money(cash.unsettled)),
             ("bridge", fmt_money(cash.bridge) if cash.bridge else "off"),
         ]
+    pct = sleeve.percent_exits()
     guard_rows: list[Row] = [
+        (
+            "exits",
+            f"stop -{pct[0].normalize()}% · target +{pct[1].normalize()}%"
+            if pct is not None
+            else "engine plan (ATR)",
+        ),
         ("loss stop", f"-{fmt_money(sleeve.max_loss)}" if sleeve.max_loss else "off"),
         ("status", "[red]halted[/red]" if sleeve.halted else "[green]buying[/green]"),
     ]
+    card = view.scorecard
+    score_rows: list[Row] = (
+        [
+            ("trades", str(card.trades)),
+            win_loss(card.wins, card.losses, 10),
+            ("avg win", fmt_signed(card.avg_win) if card.avg_win is not None else "—"),
+            ("avg loss", fmt_signed(card.avg_loss) if card.avg_loss is not None else "—"),
+            ("net", f"[{tone(card.net)[0]}]{fmt_signed(card.net)}[/]"),
+        ]
+        if card.trades
+        else [("trades", "none closed yet")]
+    )
     out: list[RenderableType] = [
         dashboard(
             top,
             ("💰 Sleeve", money, "cyan"),
             ("💵 Cash", cash_rows, "green"),
             ("🛑 Guard", guard_rows, "yellow"),
+            ("🎯 Scorecard", score_rows, "magenta"),
         )
     ]
     if view.positions:

@@ -406,6 +406,16 @@ def entry_levels(
     return stop, target
 
 
+def percent_levels(
+    price: Decimal, stop_pct: Decimal, target_pct: Decimal
+) -> tuple[Decimal, Decimal]:
+    """Stop and target a fixed percent below and above `price` — the human
+    sleeve's percent exits (SB-2189). Used at the buy (off the price seen) and
+    again at the fill (off the price paid), as `entry_levels` is."""
+    hundred = Decimal(100)
+    return price * (1 - stop_pct / hundred), price * (1 + target_pct / hundred)
+
+
 def plan_entry(
     bars: Sequence[Bar],
     position_size: Decimal,

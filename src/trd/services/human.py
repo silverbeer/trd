@@ -3,7 +3,9 @@ manages the exit.
 
 A human slot is an ordinary `engine_position` with strategy `human`. The owner
 asks for a buy (`trd engine human buy SYM`); trd sizes it to one human slot,
-plans the stop and target from ATR exactly as a scan's entry would, and writes a
+plans the stop and target from ATR exactly as a scan's entry would — or, with
+percent exits set on the sleeve (SB-2189), a fixed percent below and above the
+price, for quick in-and-out bounce trades — and writes a
 buy intent the live runner places like any other — the phone approval is still
 the gate. From the fill on, the position is the engine's to exit: stop, trail,
 target, indicator and time, the same rules as every engine position. "Let it
@@ -25,7 +27,7 @@ from datetime import datetime
 from decimal import Decimal
 
 import duckdb
-from pydantic import BaseModel
+from pydantic import BaseModel, computed_field
 
 from trd.data.market_calendar import SESSION_OPEN, is_session_day
 from trd.engine.bars import DAILY
@@ -43,7 +45,7 @@ from trd.models import (
     is_human,
 )
 from trd.providers.base import MarketDataProvider
-from trd.services.engine import ATR_PERIOD, EngineService, plan_entry
+from trd.services.engine import ATR_PERIOD, EngineService, percent_levels, plan_entry
 from trd.services.off_hours import Window, order_timing
 from trd.services.sync import SyncService
 
@@ -53,6 +55,9 @@ MIN_BARS = ATR_PERIOD + 1
 # sessions it has, never fewer than this many. Below it one wild opening bar
 # would be most of the average and the stop would be a guess.
 YOUNG_MIN_ATR_SESSIONS = 5
+# Percent exits (SB-2189): bounds that catch a typo (30 for 3.0), not a policy.
+MAX_STOP_PCT = Decimal(50)
+MAX_TARGET_PCT = Decimal(100)
 # What a name with too little history gets pulled, in years — the same depth
 # 'trd engine add' pulls, so the exit rules have their lookbacks.
 BACKFILL_YEARS = 2
@@ -62,6 +67,41 @@ LIVE_ONLY = (
     "intent, which is how the human sleeve's cash is kept apart from the engine's. A "
     "paper engine has none."
 )
+
+
+class HumanScorecard(BaseModel):
+    """Closed human trades (SB-2189): is "lots of small wins" adding up?
+
+    Dollars, not R: a percent-exit trade and an ATR-plan trade have different R,
+    and the question is what reached the account. A trade that booked exactly
+    zero is a scratch, neither win nor loss."""
+
+    trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    won: Decimal = Decimal(0)
+    lost: Decimal = Decimal(0)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def win_rate(self) -> Decimal | None:
+        decided = self.wins + self.losses
+        return (Decimal(self.wins) / decided * 100).quantize(Decimal("0.1")) if decided else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def avg_win(self) -> Decimal | None:
+        return (self.won / self.wins).quantize(Decimal("0.01")) if self.wins else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def avg_loss(self) -> Decimal | None:
+        return (self.lost / self.losses).quantize(Decimal("0.01")) if self.losses else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def net(self) -> Decimal:
+        return self.won + self.lost
 
 
 class HumanView(BaseModel):
@@ -78,6 +118,7 @@ class HumanView(BaseModel):
     let_run: list[str] = []
     realized: Decimal = Decimal(0)
     unrealized: Decimal = Decimal(0)
+    scorecard: HumanScorecard = HumanScorecard()
 
 
 class HumanBuy(BaseModel):
@@ -128,7 +169,23 @@ class HumanService:
             let_run=[r.instrument.symbol for r in rows if r.position.id in let_run],
             realized=realized,
             unrealized=unrealized,
+            scorecard=self._scorecard(account.id),
         )
+
+    def _scorecard(self, account_id: int) -> HumanScorecard:
+        card = HumanScorecard()
+        for position, _ in self.engine.positions.list_closed(account_id):
+            if not is_human(position.strategy):
+                continue
+            pnl = position.booked_pnl
+            card.trades += 1
+            if pnl > 0:
+                card.wins += 1
+                card.won += pnl
+            elif pnl < 0:
+                card.losses += 1
+                card.lost += pnl
+        return card
 
     # ---------------------------------------------------------------- writes
 
@@ -140,11 +197,18 @@ class HumanService:
         bridge: Decimal | None = None,
         no_bridge: bool = False,
         max_loss: Decimal | None = None,
+        stop_pct: Decimal | None = None,
+        target_pct: Decimal | None = None,
+        atr_exits: bool = False,
     ) -> HumanView:
         """Create or change the human sleeve. Only what is passed changes.
 
         A new human capital raises the TOTAL capital by the difference, so the
         engine sleeve (total - human) keeps exactly what it had.
+
+        `stop_pct`/`target_pct` (SB-2189) give the NEXT human buys percent exits;
+        `atr_exits` clears both, back to the engine's ATR plan. Open positions
+        keep the levels they were opened with.
         """
         config = self.engine.config()
         account = self.engine.account()
@@ -166,6 +230,22 @@ class HumanService:
             raise TrdError("--bridge cannot be negative. Use --no-bridge to switch it off.")
         if max_loss is not None and max_loss <= 0:
             raise TrdError("--max-loss must be positive — set it as high as you mean it.")
+        if atr_exits and (stop_pct is not None or target_pct is not None):
+            raise TrdError("--atr-exits clears the percent exits; give it alone.")
+        if stop_pct is not None and not (0 < stop_pct < MAX_STOP_PCT):
+            raise TrdError(f"--stop-pct must be above 0 and below {MAX_STOP_PCT}.")
+        if target_pct is not None and not (0 < target_pct <= MAX_TARGET_PCT):
+            raise TrdError(f"--target-pct must be above 0 and at most {MAX_TARGET_PCT}.")
+        if atr_exits:
+            new_stop_pct = new_target_pct = None
+        else:
+            new_stop_pct = stop_pct if stop_pct is not None else _held(current, "stop_pct")
+            new_target_pct = target_pct if target_pct is not None else _held(current, "target_pct")
+        if (new_stop_pct is None) != (new_target_pct is None):
+            raise TrdError(
+                "Percent exits need both --stop-pct and --target-pct "
+                "(or --atr-exits for the engine's plan)."
+            )
 
         old_capital = current.capital if current is not None else Decimal(0)
         new_capital = capital if capital is not None else old_capital
@@ -221,6 +301,8 @@ class HumanService:
                 halted=current.halted if current is not None else False,
                 halt_reason=current.halt_reason if current is not None else None,
                 halted_at=current.halted_at if current is not None else None,
+                stop_pct=new_stop_pct,
+                target_pct=new_target_pct,
             ),
             at,
         )
@@ -332,6 +414,10 @@ class HumanService:
         if plan is None:
             raise TrdError(f"{instrument.symbol}: {skip or 'cannot be sized'}.")
         price = bars[-1].close
+        stop_price, target_price = plan.stop_price, plan.target_price
+        if (pct := sleeve.percent_exits()) is not None:
+            # Size stays exposure (one slot's dollars); only the exits change.
+            stop_price, target_price = percent_levels(price, *pct)
         timing = order_timing(at, Side.BUY, plan.quantity, price, limit=limit, budget=sleeve.size)
         # An after-hours order buys whole shares at most at its limit.
         cost = timing.quantity * (timing.limit_price or price)
@@ -350,8 +436,8 @@ class HumanService:
             reason=reason,
             strategy=HUMAN_STRATEGY,
             created_at=at,
-            stop_price=plan.stop_price,
-            target_price=plan.target_price,
+            stop_price=stop_price,
+            target_price=target_price,
             atr_at_entry=plan.atr,
             not_before=timing.not_before,
             expires_at=timing.expires_at,
@@ -430,4 +516,9 @@ class HumanService:
         return self.engine.guards.check_human_loss(account, at, quotes)
 
 
-__all__ = ["HumanBuy", "HumanService", "HumanView"]
+def _held(sleeve: EngineHuman | None, field: str) -> Decimal | None:
+    """A percent exit the sleeve already has, for a `set` that leaves it alone."""
+    return getattr(sleeve, field) if sleeve is not None else None
+
+
+__all__ = ["HumanBuy", "HumanScorecard", "HumanService", "HumanView"]
