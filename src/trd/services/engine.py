@@ -28,7 +28,7 @@ import duckdb
 from pydantic import BaseModel, computed_field
 
 from trd.build import build_version
-from trd.data.market_calendar import REGULAR_CLOSE, session_close
+from trd.data.market_calendar import REGULAR_CLOSE, session_close, session_close_minute
 from trd.engine import DEFAULT_EXIT_PARAMS, EXIT_REGISTRY, evaluate_exits, missing_rules, regime
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.bars import (
@@ -50,6 +50,8 @@ from trd.engine.exits import (
     is_manual_exit,
     is_rotate_exit,
 )
+from trd.engine.laggard import WINDOW_MINUTES as LAGGARD_WINDOW_MINUTES
+from trd.engine.laggard import day_pct, gap_param, laggard_exit
 from trd.engine.regime import REGIME_SYMBOLS
 from trd.engine.settlement import CashLedger, Flow, ledger, settles_on, unsettled_funding
 from trd.engine.temperature import market_temperature
@@ -81,6 +83,7 @@ from trd.models import (
     SignalRow,
     SizingMode,
     StrategyStat,
+    Temperature,
     TradeExplanation,
     intent_expiry_cutoff,
     is_human,
@@ -1280,6 +1283,7 @@ class EngineService:
         closed_ids: set[int] = set()
         source = self.bars(config)
         let_run = self.let_run.ids()
+        laggard_spy = self._laggard_spy(config, result.temperature, now)
         for position, instrument in open_positions:
             stored = source.stored(instrument.id)
             quote = quotes.get(instrument.symbol)
@@ -1306,6 +1310,21 @@ class EngineService:
                 config.timeframe,
                 skip=LET_RUN_SKIPS if position.id in let_run else frozenset(),
             )
+            if (
+                decision is None
+                and laggard_spy is not None
+                and quote is not None
+                and not is_human(position.strategy)
+                and position.id not in let_run
+                and position.opened_at.date() < today
+            ):
+                # The laggard exit (SB-2192): the market's day, which no
+                # registered rule is handed, so it is asked after they all pass.
+                decision = laggard_exit(
+                    day_pct(quote.price, quote.prev_close),
+                    laggard_spy,
+                    gap_param(config.exit_params),
+                )
             if decision is None or position.id in exiting:
                 # Also the path for a live position whose sell is already in
                 # flight: the state machine keeps advancing, so a rejected order
@@ -1357,6 +1376,29 @@ class EngineService:
                     closed_ids.add(position.id)
             result.closed.append(fill)
         return closed_ids
+
+    @staticmethod
+    def _laggard_spy(
+        config: EngineConfig, temperature: MarketTemperature | None, now: datetime
+    ) -> Decimal | None:
+        """SPY's day move when the laggard exit may fire this pass, else None.
+
+        All of: `laggard_gap` on, a daily engine (an intraday trade rarely lives
+        through a session), a HOT read with SPY in it, and the clock inside the
+        last LAGGARD_WINDOW_MINUTES before the session's close — the study
+        measured at the close, and a name 4 points behind at 10:00 is not one
+        4 points behind at the bell.
+        """
+        if gap_param(config.exit_params) <= 0 or config.timeframe != DAILY:
+            return None
+        if temperature is None or temperature.label != Temperature.HOT:
+            return None
+        if temperature.spy_pct is None:
+            return None
+        minute = now.hour * 60 + now.minute
+        if minute < session_close_minute(now.date()) - LAGGARD_WINDOW_MINUTES:
+            return None
+        return temperature.spy_pct
 
     def _exit_fill(
         self,

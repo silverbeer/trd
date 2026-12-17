@@ -48,13 +48,8 @@ import duckdb
 from pydantic import BaseModel, computed_field
 
 from trd.engine.bars import DAILY
+from trd.engine.laggard import day_moves, day_pct, hot_sessions
 from trd.engine.regime import TREND_SYMBOL, VIX_SYMBOL
-from trd.engine.temperature import (
-    HOT_BREADTH_PCT,
-    HOT_SPY_PCT,
-    MIN_BREADTH_NAMES,
-    VIX_SPIKE_PCT,
-)
 from trd.errors import TrdError
 from trd.models import DailyBar
 from trd.repos import InstrumentRepo, PriceRepo
@@ -68,9 +63,6 @@ DEFAULT_GAPS = (Decimal(1), Decimal(2), Decimal(3), Decimal(5))
 SELL_COST_PCT = Decimal("0.05")
 HYPOTHESIS_BELOW = 20
 SIGNIFICANT_SE = 2.0
-# A one-session move past this is a split stored unadjusted, or a collapse:
-# not a day's move to compare with SPY's. Same bound as the human brief.
-MAX_DAY_MOVE_PCT = Decimal(50)
 
 CAVEATS = [
     "Replayed trades, not live fills: the exits are the backtest's, and the backtest's"
@@ -82,53 +74,6 @@ CAVEATS = [
     "A sale frees a slot. What the freed cash would have bought is not counted: the"
     " edge is selling against holding, nothing more.",
 ]
-
-
-def _day_pct(today: DailyBar, prev: DailyBar) -> Decimal | None:
-    if prev.close <= 0:
-        return None
-    move = (today.close / prev.close - 1) * 100
-    return move if abs(move) <= MAX_DAY_MOVE_PCT else None
-
-
-def day_moves(bars: Sequence[DailyBar]) -> dict[date, Decimal]:
-    """Each session's close-to-close move, percent, keyed by its date."""
-    out: dict[date, Decimal] = {}
-    for prev, today in pairwise(bars):
-        if (move := _day_pct(today, prev)) is not None:
-            out[today.date] = move
-    return out
-
-
-def hot_sessions(
-    spy: Mapping[date, Decimal],
-    universe: Mapping[str, Mapping[date, Decimal]],
-    vix: Mapping[date, Decimal] | None = None,
-) -> dict[date, Decimal]:
-    """The hot sessions, each with SPY's move that day.
-
-    Breadth is the share of the universe up on the day, over the names with a
-    move that day, and needs MIN_BREADTH_NAMES of them. SPY and VIX are never
-    in the universe they are measured against.
-    """
-    out: dict[date, Decimal] = {}
-    for day, spy_pct in spy.items():
-        if spy_pct < HOT_SPY_PCT:
-            continue
-        moves = [
-            m[day]
-            for symbol, m in universe.items()
-            if symbol not in (TREND_SYMBOL, VIX_SYMBOL) and day in m
-        ]
-        if len(moves) < MIN_BREADTH_NAMES:
-            continue
-        breadth = Decimal(sum(1 for m in moves if m > 0)) / Decimal(len(moves)) * 100
-        if breadth < HOT_BREADTH_PCT:
-            continue
-        if vix is not None and vix.get(day, Decimal(0)) >= VIX_SPIKE_PCT:
-            continue
-        out[day] = spy_pct
-    return out
 
 
 class LaggardRow(BaseModel):
@@ -294,8 +239,8 @@ def first_hot_rows(
         for prev, today in pairwise(series):
             if not (entry < today.date < exit_) or today.date not in hot:
                 continue
-            day_pct = _day_pct(today, prev)
-            if day_pct is None or today.close <= 0:
+            move = day_pct(today.close, prev.close)
+            if move is None:
                 continue
             spy_pct = hot[today.date]
             rows.append(
@@ -305,9 +250,9 @@ def first_hot_rows(
                     session=today.date,
                     exit_date=exit_,
                     exit_rule=trade.rule,
-                    day_pct=day_pct,
+                    day_pct=move,
                     spy_pct=spy_pct,
-                    gap_pts=day_pct - spy_pct,
+                    gap_pts=move - spy_pct,
                     close=today.close,
                     exit_price=trade.exit_price,
                     hold_pct=(trade.exit_price / today.close - 1) * 100,

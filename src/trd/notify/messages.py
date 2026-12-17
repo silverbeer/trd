@@ -29,7 +29,14 @@ from decimal import ROUND_DOWN, Decimal
 from html import escape, unescape
 from typing import Any
 
-from trd.engine import EXIT_REGISTRY, ROTATE_EXIT_NAME, is_manual_exit, is_rotate_exit
+from trd.engine import (
+    EXIT_REGISTRY,
+    LAGGARD_EXIT_NAME,
+    ROTATE_EXIT_NAME,
+    is_laggard_exit,
+    is_manual_exit,
+    is_rotate_exit,
+)
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.bars import DAILY
 from trd.models import (
@@ -123,6 +130,8 @@ def _rule_name(key: str | None) -> str | None:
     if is_rotate_exit(key):
         # Not a registered rule (the entry pass decides it), so it has no `name`.
         return ROTATE_EXIT_NAME
+    if is_laggard_exit(key):
+        return LAGGARD_EXIT_NAME
     rule = EXIT_REGISTRY.get(key)
     return rule.name if rule else key
 

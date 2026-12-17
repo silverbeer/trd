@@ -77,6 +77,10 @@ SCOPES: dict[str, ParamScope] = {
     "rotate_regime_sma": ParamScope.OPEN,
     "rotate_margin": ParamScope.OPEN,
     "max_per_symbol": ParamScope.BACKTEST,
+    # The laggard exit (SB-2192): read every pass against the open book, live
+    # included (it writes a sell intent like any exit). Daily engines only, so
+    # INACTIVE on a day engine (`scope_on`).
+    "laggard_gap": ParamScope.OPEN,
 }
 # A zero here is not "off" — it is a stop at the entry price, a target at the
 # entry price, or a trail glued to the high.
@@ -121,6 +125,8 @@ def scope_on(key: str, params: dict[str, float], live: bool) -> ParamScope:
     which decides whether a holding is sold."""
     scope = SCOPES.get(key, ParamScope.OPEN)
     if key in ROTATE_PARAMS and (live or float(params.get("flat_at_minute", 0)) > 0):
+        return ParamScope.INACTIVE
+    if key == "laggard_gap" and float(params.get("flat_at_minute", 0)) > 0:
         return ParamScope.INACTIVE
     if key == "regime_vix_max" and rotation_active(params, live):
         return ParamScope.OPEN
