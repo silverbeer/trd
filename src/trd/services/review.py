@@ -39,7 +39,14 @@ from statistics import median
 from pydantic import BaseModel, computed_field
 
 from trd.build import build_version
-from trd.engine import EXIT_REGISTRY, ROTATE_EXIT_NAME, is_manual_exit, is_rotate_exit
+from trd.engine import (
+    EXIT_REGISTRY,
+    LAGGARD_EXIT_NAME,
+    ROTATE_EXIT_NAME,
+    is_laggard_exit,
+    is_manual_exit,
+    is_rotate_exit,
+)
 from trd.engine import REGISTRY as STRATEGIES
 from trd.models import EngineConfig, SignalOutcome, TradeOutcome
 from trd.services.daily_report import EngineDay, engine_day
@@ -317,6 +324,10 @@ ROTATE_INTENT = (
     "With the book full, sell the coldest eligible holding to take a signal that "
     "outscores the one that bought it, at most once a session."
 )
+LAGGARD_INTENT = (
+    "On a hot market day, sell a holding whose day move is far behind SPY's: "
+    "a name the rally left behind (SB-2192)."
+)
 
 
 def _rule_bits(key: str | None) -> tuple[str | None, str | None]:
@@ -324,6 +335,8 @@ def _rule_bits(key: str | None) -> tuple[str | None, str | None]:
         return None, None
     if is_rotate_exit(key):
         return ROTATE_EXIT_NAME, ROTATE_INTENT
+    if is_laggard_exit(key):
+        return LAGGARD_EXIT_NAME, LAGGARD_INTENT
     rule = EXIT_REGISTRY.get(key)
     if rule is None:
         return key, None

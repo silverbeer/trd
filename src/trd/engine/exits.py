@@ -87,6 +87,12 @@ DEFAULT_EXIT_PARAMS: dict[str, float] = {
     # competes for a free slot like any other, one new entry per name per bar.
     # BACKTEST ONLY: the live scan does not read it.
     "max_per_symbol": 1.0,
+    # Laggard exit (SB-2192): on a hot session, sell a holding whose day move is
+    # at least N points behind SPY's. 0 = off, the default. Daily engines only,
+    # never in the entry session, never a human or let-run position; the live
+    # scan asks only in the last 30 minutes before the close. SB-2191 measured
+    # 4+ points: +2.85% ±0.95 for the sale, n=28 over 10 years.
+    "laggard_gap": 0.0,
 }
 
 # Knobs read as whole numbers (a minute count, an SMA period). The bag stores
@@ -535,6 +541,19 @@ ROTATE_EXIT_NAME = "Rotation"
 def is_rotate_exit(rule: str | None) -> bool:
     """Whether an exit was a rotation: sold to free its slot for a new signal."""
     return rule == ROTATE_EXIT_RULE
+
+
+# The rule recorded when the laggard exit sells (SB-2192, `laggard_gap`). Not in
+# RULES/REGISTRY: it needs the whole market's day (SPY, breadth), which no
+# registered rule is handed, so the scan and the backtest decide it after
+# `evaluate` has passed. Its trades count in the scorecards, as rotation's do.
+LAGGARD_EXIT_RULE = "laggard"
+LAGGARD_EXIT_NAME = "Laggard"
+
+
+def is_laggard_exit(rule: str | None) -> bool:
+    """Whether an exit was the laggard rule: far behind SPY on a hot day."""
+    return rule == LAGGARD_EXIT_RULE
 
 
 # Exit params that are inert without their rule. A stored config can outlive the

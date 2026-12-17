@@ -880,7 +880,25 @@ trd engine laggard [--years N] [--start ISO] [--end ISO] [--gap 1,2,3,5] [--cost
                                       # -0.61% (noise); 4+ pts +2.85% ±0.95 n=28, t=3.0, both
                                       # halves +; 5+ +4.37% ±1.28 n=18; 6+ +4.25% n=9. Live (2y):
                                       # 5+ n=5, too few. Rare (~3 a year) and small n: a candidate
-                                      # rule (sell at gap <= -4 on a hot day), NOT wired in
+                                      # rule (sell at gap <= -4 on a hot day) — built as
+                                      # laggard_gap (SB-2192), below; off by default
+trd engine config set -p laggard_gap=N --reason ...   # (SB-2192) the LAGGARD EXIT, 0 = off
+                                      # (default): on a HOT session (the temperature's read),
+                                      # sell an ENGINE position whose day move is N+ points
+                                      # behind SPY's (rule 'laggard', not in the exit registry:
+                                      # it needs the market's day, asked after evaluate passes).
+                                      # Daily engines only; never the entry session, a human or
+                                      # a let-run position; the live scan asks only in the last
+                                      # 30 min before the close (the study measured at the
+                                      # close); live writes a sell intent like any exit. The
+                                      # backtest/sweep read it on daily walks (decided at the
+                                      # close, SPY/VIX loaded for it); what-if refuses it and
+                                      # sets laggard exits aside as it does rotations.
+                                      # MEASURED 2026-12-17, swing sweep (10y, ~3,950 trades):
+                                      # baseline 0.127R / 362%; gap 3 0.126R / 354%; 4 0.129R /
+                                      # 366%; 5 0.126R / 358%; 6 0.127R / 362% — none
+                                      # significant, DD unchanged. The per-trade edge is real
+                                      # but too rare to move the book: leave it OFF
 trd engine replay-match [--days 30] [--start ISO] [--end ISO] [--entry-fill open|close] [--json]
                                       # does the backtest trade the way the engine did? Replays
                                       # the window and pairs it with the live trades (same name,

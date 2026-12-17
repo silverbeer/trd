@@ -42,7 +42,12 @@ import duckdb
 from pydantic import BaseModel, computed_field
 
 from trd.engine.bars import BarSource, bucket_start
-from trd.engine.exits import DEFAULT_EXIT_PARAMS, is_manual_exit, is_rotate_exit
+from trd.engine.exits import (
+    DEFAULT_EXIT_PARAMS,
+    is_laggard_exit,
+    is_manual_exit,
+    is_rotate_exit,
+)
 from trd.errors import TrdError
 from trd.models import Bar, EngineConfig, EnginePosition, PositionStatus
 from trd.repos import InstrumentRepo, PriceRepo
@@ -65,6 +70,9 @@ ENTRY_PARAMS = frozenset(
         "rotate_regime_sma",
         "rotate_margin",
         "max_per_symbol",
+        # Needs the whole market's day (SPY, breadth): a replay of one name's
+        # bars has none, so it would replay the baseline under a new name.
+        "laggard_gap",
     }
 )
 
@@ -291,11 +299,14 @@ def compare(
     # was a person's, so it stays out of everything scored against what the live
     # trade booked: the actual arm, the replay gap and the same-rule share.
     # A rotation (SB-1941) likewise: its exit was the entry pass making room for
-    # a new signal, which no exit param can reproduce.
+    # a new signal, which no exit param can reproduce. A laggard exit (SB-2192)
+    # too: it read SPY and breadth, which a one-name replay cannot.
     booked = [
         (p, b)
         for p, b, _ in kept
-        if not is_manual_exit(p.exit_rule) and not is_rotate_exit(p.exit_rule)
+        if not is_manual_exit(p.exit_rule)
+        and not is_rotate_exit(p.exit_rule)
+        and not is_laggard_exit(p.exit_rule)
     ]
     manual = sum(1 for p, _, _ in kept if is_manual_exit(p.exit_rule))
     if manual:
@@ -303,6 +314,11 @@ def compare(
     rotated = sum(1 for p, _, _ in kept if is_rotate_exit(p.exit_rule))
     if rotated:
         excluded["rotated out (rotate): out of 'actual' and the replay error"] += rotated
+    # A laggard exit (SB-2192) read the whole market's day, which one name's
+    # replay has no way to see.
+    lagged = sum(1 for p, _, _ in kept if is_laggard_exit(p.exit_rule))
+    if lagged:
+        excluded["laggard exit: out of 'actual' and the replay error"] += lagged
     actual_r = [p.realized_r or Decimal(0) for p, _ in booked]
     actual = _arm(
         "actual",

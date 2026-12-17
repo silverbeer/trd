@@ -58,6 +58,7 @@ from trd.engine.exits import (
     exit_quantity,
     fractional_params,
 )
+from trd.engine.laggard import day_moves, day_pct, gap_param, hot_sessions, laggard_exit
 from trd.engine.settlement import settles_on
 from trd.errors import TrdError
 from trd.models import (
@@ -679,6 +680,19 @@ def simulate(
         pending_total = sum(pending.values(), Decimal(0)) + incoming
         return cost <= cash + min(bridge or Decimal(0), pending_total)
 
+    # Laggard exit (SB-2192): off at 0. A daily walk decides at the close, which
+    # is where SB-2191 measured it; an intraday walk never reads it, as the live
+    # scan does not on an intraday engine.
+    lag_gap = gap_param(exit_params)
+    lag_hot: dict[date, Decimal] = {}
+    if lag_gap > 0 and not source.is_intraday and regime.TREND_SYMBOL in regime_series:
+        vix_bars = regime_series.get(regime.VIX_SYMBOL)
+        lag_hot = hot_sessions(
+            day_moves(regime_series[regime.TREND_SYMBOL]),
+            {s: day_moves(b) for s, b in daily_series.items()},
+            day_moves(vix_bars) if vix_bars else None,
+        )
+
     rotated_on: date | None = None
     rotations = 0
     # Pyramiding (SB-1655): how many positions one name may hold at once. 1 is
@@ -741,6 +755,30 @@ def simulate(
             else:
                 cash += proceeds
             if decision is None:
+                if today in lag_hot and i > 0 and position.opened_at.date() < today:
+                    lagged = laggard_exit(
+                        day_pct(bars[i].close, bars[i - 1].close), lag_hot[today], lag_gap
+                    )
+                    if lagged is not None:
+                        price = bars[i].close
+                        sold = position.remaining_quantity
+                        position.book_exit(sold, price)
+                        if settlement:
+                            settle = settles_on(today)
+                            pending[settle] = pending.get(settle, Decimal(0)) + price * sold
+                        else:
+                            cash += price * sold
+                        record_close(
+                            pid,
+                            price,
+                            lagged.rule,
+                            lagged.reason,
+                            i,
+                            stamp,
+                            today,
+                            just_closed,
+                            lived_exit_bar=True,
+                        )
                 return
             record_close(
                 pid,
@@ -1287,6 +1325,21 @@ class BacktestService:
                         "then 'trd sync --years 10'."
                     )
                 regime_series[symbol] = self.prices.daily_bars(found.id)
+        if gap_param(params) > 0:
+            # The laggard exit's hot-session read (SB-2192) needs SPY, and VIX
+            # when stored. No SPY = no hot session = it never fires, said here.
+            for symbol in (regime.TREND_SYMBOL, regime.VIX_SYMBOL):
+                if symbol in regime_series:
+                    continue
+                found = self.instruments.get_by_symbol(symbol)
+                stored = self.prices.daily_bars(found.id) if found is not None else []
+                if stored:
+                    regime_series[symbol] = stored
+                elif symbol == regime.TREND_SYMBOL:
+                    no_history.append(
+                        f"laggard: no {symbol} bars, so no session is hot and it never "
+                        "fires — run 'trd engine init' and 'trd sync'"
+                    )
         if rotate.on:
             # Rotation's market check (SB-1938) fails closed instead of refusing
             # the run: a series it needs and cannot find means no swap, and the
