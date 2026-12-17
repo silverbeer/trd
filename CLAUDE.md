@@ -864,6 +864,23 @@ trd engine rotation [--cost 0.1] [--start ISO] [--end ISO] [-n 10] [--json]
                                       # outcomes agreed (held-name signals -0.24R vs taken
                                       # -0.12R over 5 sessions, n=148, ~1 SE). Not significant:
                                       # one position per symbol stays the live rule
+trd engine laggard [--years N] [--start ISO] [--end ISO] [--gap 1,2,3,5] [--cost 0.05] [-n 10] [--json]
+                                      # does LAGGING THE MARKET ON A HOT DAY predict a holding's
+                                      # next move? (SB-2191) Replays the engine's config; for each
+                                      # trade held through a hot session (the market temperature's
+                                      # thresholds: SPY >= +1%, >= 70% of the universe up, no VIX
+                                      # spike) its FIRST one: day move vs SPY's (gap, points) and
+                                      # what holding to the real exit did from that close. Per gap:
+                                      # sell edge (= -hold - cost) ± SE, median, halves, and
+                                      # laggards' hold vs the keepers' (lag means something, or any
+                                      # hot-day sale helps?). Read-only, no network, daily only.
+                                      # MEASURED 2026-12-17, swing (10y, 3,937 trades, 300 hot
+                                      # sessions, 1,391 held through one): selling on ANY hot day
+                                      # -1.02% ±0.17 (hold them); 1 pt behind -0.82% ±0.35, 2 pts
+                                      # -0.61% (noise); 4+ pts +2.85% ±0.95 n=28, t=3.0, both
+                                      # halves +; 5+ +4.37% ±1.28 n=18; 6+ +4.25% n=9. Live (2y):
+                                      # 5+ n=5, too few. Rare (~3 a year) and small n: a candidate
+                                      # rule (sell at gap <= -4 on a hot day), NOT wired in
 trd engine replay-match [--days 30] [--start ISO] [--end ISO] [--entry-fill open|close] [--json]
                                       # does the backtest trade the way the engine did? Replays
                                       # the window and pairs it with the live trades (same name,

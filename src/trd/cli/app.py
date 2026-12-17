@@ -72,6 +72,8 @@ from trd.cli.render import (
     human_study_renderables,
     income_table,
     indicator_panel,
+    laggard_rows_table,
+    laggard_table,
     live_report_renderables,
     lots_summary,
     lots_table,
@@ -218,6 +220,7 @@ from trd.services.human import HumanService
 from trd.services.human_brief import STUDY_SAMPLES, STUDY_SEED, HumanBriefService
 from trd.services.indicators import seed_defaults
 from trd.services.ira_compare import IraCompareService
+from trd.services.laggard import SELL_COST_PCT, LaggardService
 from trd.services.live_now import live_now
 from trd.services.live_report import live_report
 from trd.services.outcomes import OutcomeService
@@ -3028,6 +3031,63 @@ def engine_rotation(
     console.print(rotation_table(report))
     if report.rows:
         console.print(rotation_rows_table(report, rows))
+    for caveat in report.caveats:
+        console.print(f"[dim]· {caveat}[/dim]")
+
+
+@engine_app.command("laggard")
+def engine_laggard(
+    years: Annotated[
+        int | None, typer.Option("--years", help="Replay this many years of history.")
+    ] = None,
+    start: Annotated[
+        str | None, typer.Option("--start", help="First session (YYYY-MM-DD).")
+    ] = None,
+    end: Annotated[str | None, typer.Option("--end", help="Last session (YYYY-MM-DD).")] = None,
+    gap: Annotated[
+        str,
+        typer.Option("--gap", help="Points behind SPY that make a laggard, comma-separated."),
+    ] = "1,2,3,5",
+    cost: Annotated[
+        float, typer.Option("--cost", help="Cost of the sale, percent of the position.")
+    ] = float(SELL_COST_PCT),
+    rows: Annotated[int, typer.Option("--rows", "-n", help="Biggest laggards to list.")] = 10,
+    as_json: JsonOpt = False,
+) -> None:
+    """Does lagging the market on a hot day predict a holding's next move?
+
+    Replays this engine's config. For every trade held through a hot session
+    (the market temperature's thresholds: S&P up big, most of the universe up),
+    its first one: the holding's day move against SPY's, and what holding to
+    the trade's real exit did from that close. Per gap threshold: the edge of
+    selling the laggards there, its halves, and laggards' holds against the
+    names that kept up. Read-only, no network. Daily engines only.
+    """
+    _use_json(as_json)
+    db_path = get_settings().db_path
+    try:
+        if not db_path.exists():
+            raise TrdError(f"No database at {db_path}. Run 'trd init' first.")
+        try:
+            gaps = [Decimal(g.strip()) for g in gap.split(",") if g.strip()]
+        except ArithmeticError as exc:
+            raise TrdError(f"--gap must be numbers, comma-separated: {gap!r}") from exc
+        report = LaggardService(connect_read_only(db_path)).report(
+            years=years,
+            start=d.date() if (d := _parse_date(start)) else None,
+            end=e.date() if (e := _parse_date(end)) else None,
+            cost_pct=Decimal(str(cost)),
+            gaps=gaps,
+        )
+    except TrdError as exc:
+        _fail(exc)
+        return
+    if as_json:
+        _emit_json(report)
+        return
+    console.print(laggard_table(report))
+    if report.rows:
+        console.print(laggard_rows_table(report, rows))
     for caveat in report.caveats:
         console.print(f"[dim]· {caveat}[/dim]")
 
