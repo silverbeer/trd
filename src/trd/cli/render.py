@@ -66,6 +66,7 @@ from trd.services.exit_whatif import WhatIfArm, WhatIfResult
 from trd.services.history import HistoryResult
 from trd.services.human import HumanBuy, HumanView
 from trd.services.human_brief import HumanBrief, Paired, StudyReport
+from trd.services.laggard import LaggardReport, LagStat
 from trd.services.live_report import LiveReport
 from trd.services.movers import MoverRow
 from trd.services.outcomes import OutcomeSummary
@@ -3848,6 +3849,85 @@ def rotation_rows_table(report: RotationReport, limit: int = 10) -> Table:
             f"{row.keep_pct:+.2f}%" if row.keep_pct is not None else "—",
             f"{row.edge_pct:+.2f}%" if row.edge_pct is not None else "—",
             row.status.replace("_", " "),
+        )
+    return table
+
+
+def _lag_cell(stat: LagStat) -> str:
+    if stat.mean_pct is None:
+        return "—"
+    se = f" ±{stat.se_pct:.2f}" if stat.se_pct is not None else ""
+    text = f"{stat.mean_pct:+.2f}%{se}"
+    return f"[bold]{text}[/bold]" if stat.significant else f"[dim]{text}[/dim]"
+
+
+def _pct_cell(value: float | None) -> str:
+    return f"{value:+.2f}%" if value is not None else "—"
+
+
+def laggard_table(report: LaggardReport) -> Table:
+    """The hot-day laggard study: per gap, the sell edge and laggards vs keepers."""
+    table = Table(
+        title=(
+            f"Laggards on hot days — {report.start} to {report.end}, {report.trades} trades, "
+            f"{report.hot_sessions} hot sessions, {report.any_hot.n} trades held through one"
+        ),
+        title_justify="left",
+        caption=(
+            f"Sell edge = minus what holding to the real exit did, minus {report.cost_pct}% "
+            "cost, ±1 SE. Bold = past 2 SE. ✓ = past 2 SE with both halves agreeing. "
+            "Vs keepers = laggards' hold minus keepers' hold (negative = laggards did worse). "
+            "Under 20 = hypothesis."
+        ),
+        caption_justify="left",
+    )
+    table.add_column("Behind SPY", style="bold", no_wrap=True)
+    table.add_column("n", justify="right")
+    table.add_column("Sell edge", justify="right")
+    table.add_column("Median", justify="right")
+    table.add_column("Sale won", justify="right")
+    table.add_column("Halves", justify="right")
+    table.add_column("Vs keepers", justify="right")
+    table.add_column("", justify="center")
+
+    def row(label: str, stat: LagStat, halves: str = "", vs: str = "", ok: str = "") -> None:
+        table.add_row(
+            label + (" [dim](hypothesis)[/dim]" if stat.hypothesis and stat.n else ""),
+            str(stat.n),
+            _lag_cell(stat),
+            _pct_cell(stat.median_pct),
+            f"{stat.wins}/{stat.n}" if stat.n else "—",
+            halves,
+            vs,
+            ok,
+        )
+
+    row("any hot day", report.any_hot)
+    table.add_section()
+    for s in report.slices:
+        halves = " / ".join(_pct_cell(h.mean_pct) for h in s.halves) or "—"
+        vs = "—"
+        if s.diff_pct is not None:
+            se = f" ±{s.diff_se_pct:.2f}" if s.diff_se_pct is not None else ""
+            text = f"{s.diff_pct:+.2f}%{se}"
+            vs = f"[bold]{text}[/bold]" if s.diff_significant else f"[dim]{text}[/dim]"
+        row(f"≥ {s.gap_pts} pts", s.laggards, halves, vs, "✓" if s.significant else "")
+    return table
+
+
+def laggard_rows_table(report: LaggardReport, limit: int = 10) -> Table:
+    table = Table(title="Biggest laggards", title_justify="left")
+    for col in ("Session", "Name", "Day", "SPY", "Gap", "Then held", "Exit"):
+        table.add_column(col, justify="left" if col in ("Session", "Name", "Exit") else "right")
+    for r in sorted(report.rows, key=lambda r: r.gap_pts)[:limit]:
+        table.add_row(
+            r.session.isoformat(),
+            f"{r.symbol} {r.strategy}",
+            f"{r.day_pct:+.2f}%",
+            f"{r.spy_pct:+.2f}%",
+            f"{r.gap_pts:+.2f}",
+            f"{r.hold_pct:+.2f}%",
+            f"{r.exit_rule} {r.exit_date}",
         )
     return table
 
