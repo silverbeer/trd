@@ -141,6 +141,7 @@ from trd.notify.messages import (
     live_report_message,
     rejected_exit_message,
     review_message,
+    streak_message,
     sunday_prep_message,
     win_loss_message,
 )
@@ -237,6 +238,11 @@ from trd.services.review import (
     review,
 )
 from trd.services.rotation import ROUND_TRIP_COST_PCT, RotationService
+from trd.services.streaks import STATE_FILENAME as STREAK_STATE_FILENAME
+from trd.services.streaks import load_state as load_streak_state
+from trd.services.streaks import save_state as save_streak_state
+from trd.services.streaks import state_of as streak_state_of
+from trd.services.streaks import streak_moments
 from trd.services.sweep import parse_axes, sweep
 from trd.services.watchdog import (
     DEFAULT_MAX_AGE_MINUTES as WATCHDOG_MAX_AGE,
@@ -2498,6 +2504,26 @@ def _notify_scan(result: ScanResult, label: str | None = None) -> None:
         _send(expired, alert=True)
 
 
+def _notify_streaks(service: EngineService, label: str | None) -> None:
+    """Streak alerts (SB-2198) on a live engine: compare the win/loss record with
+    the one last seen in TRD_HOME/.streak-alerts.json and send what changed to
+    the private alert chat. The state moves on only once delivered (or with
+    nothing to say). Never fails the command that called it: the trades are
+    already recorded."""
+    try:
+        if not service.config().is_live:
+            return
+        record = win_loss(service, datetime.now().date())
+    except TrdError as exc:
+        err_console.print(f"[yellow]streak alerts skipped: {exc}[/yellow]")
+        return
+    path = get_settings().db_path.parent / STREAK_STATE_FILENAME
+    before = load_streak_state(path)
+    moments = streak_moments(before, record) if before is not None else []
+    if not moments or _send([streak_message(moments, label)], alert=True):
+        save_streak_state(path, streak_state_of(record))
+
+
 def _send(messages: list[str], alert: bool = False, live: bool = False) -> bool:
     """Deliver to the channel, or with `alert` to the live alert chat. Missing
     configuration and delivery failures are warnings, never errors: whatever the
@@ -2696,7 +2722,9 @@ def engine_scan(
     _emit_scan(result, as_json, ndjson)
     if notify:
         config = service.config()
-        _notify_scan(result, label_from_env(config.exit_params, live=config.is_live))
+        label = label_from_env(config.exit_params, live=config.is_live)
+        _notify_scan(result, label)
+        _notify_streaks(service, label)
 
 
 @engine_app.command("monitor")
@@ -4334,6 +4362,10 @@ def engine_fills(
         _send([alert] if alert else [], alert=True)
         if result.auto_halt:
             _send([halt_message(result.auto_halt, label)], alert=True)
+        try:
+            _notify_streaks(_engine_service_ro(), label)
+        except TrdError as exc:
+            err_console.print(f"[yellow]streak alerts skipped: {exc}[/yellow]")
     if not result.ok:
         raise typer.Exit(code=1)
 

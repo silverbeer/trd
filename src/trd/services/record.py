@@ -39,6 +39,9 @@ class Tally(BaseModel):
     # The run the newest trades are on: "W3" = the last three closed above $0.
     # Scratches neither extend nor break it. None = no decided trade yet.
     streak: str | None = None
+    # What the current streak's trades booked between them (SB-2198): an ended
+    # win streak is announced with what it made.
+    run_net: Decimal = Decimal(0)
     # The longest runs on record (SB-2197): the streak to beat, and the worst.
     best_win_run: int = 0
     worst_loss_run: int = 0
@@ -150,6 +153,7 @@ def win_loss(service: EngineService, on: date, worth: Decimal | None = None) -> 
             outcomes[key].append(pnl)
     for name, record in (*buckets.items(), ("total", total)):
         record.all.streak = _streak(outcomes[name])
+        record.all.run_net = _run_net(outcomes[name])
         record.all.best_win_run, record.all.worst_loss_run = _longest(outcomes[name])
     by_day: dict[date, Decimal] = {}
     for position in closed:
@@ -180,6 +184,20 @@ def _streak(pnls: list[Decimal]) -> str | None:
             break
         run += 1
     return f"{'W' if winning else 'L'}{run}"
+
+
+def _run_net(pnls: list[Decimal]) -> Decimal:
+    """P&L summed over the current streak's trades (scratches skipped)."""
+    decided = [p for p in pnls if p != 0]
+    if not decided:
+        return Decimal(0)
+    winning = decided[-1] > 0
+    total = Decimal(0)
+    for pnl in reversed(decided):
+        if (pnl > 0) != winning:
+            break
+        total += pnl
+    return total
 
 
 def _longest(pnls: list[Decimal]) -> tuple[int, int]:

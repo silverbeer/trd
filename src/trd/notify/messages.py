@@ -62,6 +62,7 @@ from trd.services.live_now import LiveNow, NowPosition, Sleeve
 from trd.services.live_report import LivePosition, LiveReport
 from trd.services.record import BY_HAND, ENGINE, HUMAN, Tally, WinLoss
 from trd.services.review import EnginePack, ReviewResult
+from trd.services.streaks import MomentKind, StreakMoment
 from trd.services.sunday_prep import FuturesQuote, KeyLevel, SectorMove, SundayPrepBriefing
 
 # Every command these live messages ask the owner to run WRITES the live home,
@@ -1307,6 +1308,33 @@ def win_loss_lines(record: WinLoss) -> list[str]:
 def win_loss_message(record: WinLoss, label: str | None = None) -> str:
     """/record (SB-2197): the W/L block on its own."""
     return "\n".join([f"{_live_head(label)} {record.on:%a %b %-d}", "", *win_loss_lines(record)])
+
+
+_STREAK_NAMES = {**dict(_RECORD_ROWS), "total": "Σ All trades"}
+
+
+def _wins_word(n: int) -> str:
+    return f"{n} straight win{'s' if n != 1 else ''}"
+
+
+def streak_message(moments: list[StreakMoment], label: str | None = None) -> str:
+    """Streak alerts (SB-2198): one message for whatever changed this check."""
+    lines = [f"{_live_head(label)} 🔥 Streaks", ""]
+    for m in moments:
+        name = _STREAK_NAMES.get(m.bucket, m.bucket)
+        if m.kind == MomentKind.NEW_BEST:
+            lines.append(f"🏆 {name}: new record — {_wins_word(m.run)}")
+        elif m.kind == MomentKind.MILESTONE:
+            lines.append(f"🔥 {name}: {_wins_word(m.run)}")
+        elif m.kind == MomentKind.ENDED:
+            lines.append(f"🧊 {name}: win streak ended at {m.run} — {_lusd(m.net)} over the run")
+        else:
+            lines.append(f"📅 Green days: new record — {m.run} in a row")
+    lines.append("")
+    lines.append(
+        "<i>Display only: nothing that trades reads a streak. /record has the full tally.</i>"
+    )
+    return "\n".join(lines)
 
 
 def strip_html(text: str) -> str:
