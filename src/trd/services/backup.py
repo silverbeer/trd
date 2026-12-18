@@ -28,7 +28,7 @@ from trd.errors import TrdError
 from trd.models import EngineMode, SizingMode
 from trd.repos.engine import DEFAULT_EARNINGS_BLACKOUT_DAYS
 
-BACKUP_VERSION = 18
+BACKUP_VERSION = 19
 # v1 predates exit triggers and the engine; v2 keyed engine signals by bar date and
 # dropped the engine config fields added after it; v3 predates the point-in-time
 # earnings archive; v4 predates recorded income; v5 predates live-engine order
@@ -62,8 +62,10 @@ BACKUP_VERSION = 18
 # the human sleeve's hot-day target (SB-2193) — old code would restore it at the
 # default, quietly undoing an owner's override. v18: per-position hot-day targets
 # (SB-2194) — old code would drop them and a name set to run further would sell
-# at the sleeve's level.
-SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+# at the sleeve's level. v19: each position's closed_quantity and booked_pnl
+# (SB-2197) — old code restored every closed trade as booked $0, so scorecards
+# counted wins and losses as scratches. Older backups derive them on restore.
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
 
 
 class BackupStats(BaseModel):
@@ -323,13 +325,16 @@ def export_data(conn: duckdb.DuckDBPyConnection) -> dict:
             "signal_bar_ts": _iso(r[17]),
             "let_run": r[18] is not None,
             "hot_target_pct": str(r[19]) if r[19] is not None else None,
+            "closed_quantity": str(r[20]) if r[20] is not None else None,
+            "booked_pnl": str(r[21]) if r[21] is not None else None,
         }
         for r in rows(
             """
             SELECT a.name, i.symbol, p.strategy, p.opened_at, p.entry_price, p.quantity,
                    p.stop_price, p.target_price, p.atr_at_entry, p.trail_high, p.bars_held,
                    p.last_bar_date, p.status, p.closed_at, p.exit_price, p.exit_reason,
-                   p.exit_rule, s.bar_ts, lr.set_at, ht.hot_target_pct
+                   p.exit_rule, s.bar_ts, lr.set_at, ht.hot_target_pct,
+                   p.closed_quantity, p.booked_pnl
             FROM engine_position p
             JOIN account_named a ON a.id=p.account_id
             JOIN instrument i ON i.id=p.instrument_id
@@ -979,8 +984,10 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
             """INSERT INTO engine_position
                  (account_id, instrument_id, signal_id, strategy, opened_at, entry_price,
                   quantity, stop_price, target_price, atr_at_entry, trail_high, bars_held,
-                  last_bar_date, status, closed_at, exit_price, exit_reason, exit_rule)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+                  last_bar_date, status, closed_at, exit_price, exit_reason, exit_rule,
+                  closed_quantity, booked_pnl)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               RETURNING id""",
             [
                 account_id[position["account"]],
                 instrument_id[position["symbol"]],
@@ -1004,6 +1011,7 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
                 # Absent from a backup written before migration 021, which is
                 # every backup the running engines have published so far.
                 position.get("exit_rule"),
+                *_booked(position),
             ],
         ).fetchone()
         assert row is not None
@@ -1134,3 +1142,17 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
         alloc_plans=len(alloc_plans),
         import_rows=len(import_rows),
     )
+
+
+def _booked(position: dict) -> tuple[Decimal | None, Decimal | None]:
+    """(closed_quantity, booked_pnl) for a restored position (SB-2197). v19
+    carries them; an older backup's closed position derives them from its exit,
+    since it closed in one go as far as the backup can tell. An open position
+    from an older backup keeps NULL: nothing it shows says it was ever trimmed."""
+    if position.get("closed_quantity") is not None:
+        return _dec(position["closed_quantity"]), _dec(position.get("booked_pnl"))
+    exit_price = _dec(position.get("exit_price"))
+    if position["status"] == "closed" and exit_price is not None:
+        quantity = Decimal(position["quantity"])
+        return quantity, (exit_price - Decimal(position["entry_price"])) * quantity
+    return None, None

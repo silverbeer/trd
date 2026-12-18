@@ -27,6 +27,7 @@ from trd.errors import TrdError
 from trd.models import IntentStatus, MarketTemperature, PositionRow, Side
 from trd.services.daily_report import EngineDay, ExitEvent, engine_day
 from trd.services.engine import EngineService, trail_fields
+from trd.services.record import WinLoss, win_loss
 
 # How far back to look for the session before the one being reported. A long
 # weekend plus a holiday is four days; this leaves room without reading history.
@@ -155,6 +156,8 @@ class LiveReport(BaseModel):
     # The market as the session's last scan read it (SB-1538). None when no
     # scan that day recorded one.
     temperature: MarketTemperature | None = None
+    # Wins vs losses through the session (SB-2197).
+    record: WinLoss | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -304,6 +307,7 @@ def live_report(
         closed_today=closed,
         unfilled_today=unfilled,
         temperature=_temperature_on(service, on),
+        record=win_loss(service, on, worth=day.live_worth),
     )
 
 
