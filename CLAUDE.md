@@ -1066,6 +1066,14 @@ trd engine live-report [--date ISO] [--notify] [--json]
                                       # fill. Win = booked P&L
                                       # above $0 (dollars, not R). Telegram: /record reads the
                                       # same block from live.json ('record' in live-now --json)
+                                      # STREAK ALERTS (SB-2198, services/streaks.py): a live
+                                      # scan --notify and fills --notify compare the record
+                                      # with TRD_HOME/.streak-alerts.json and send the private
+                                      # chat a win streak reaching 5/10/15..., a new best (3+),
+                                      # a 5+ win run ending (with its $) and a new green-day
+                                      # best (2+). The first check only records (a deploy never
+                                      # announces); state moves on once delivered. Display
+                                      # only: nothing that trades reads a streak
 trd engine live-now [--quotes/--no-quotes] [--json]
                                       # the LIVE engine right now (SB-2105), split 🤖 ENGINE /
                                       # 🧑 HUMAN: worth, today $/%, cash, each sleeve's positions,
