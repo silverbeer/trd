@@ -458,7 +458,7 @@ def test_backup_round_trips_the_sleeve_and_let_run(tmp_path: Path, engine, human
     human.set(MONDAY, bridge=D("250"))
 
     data = export_data(conn)
-    assert data["version"] == 16
+    assert data["version"] == 17
     fresh = connect(tmp_path / "fresh.duckdb")
     restore_data(fresh, data)
 

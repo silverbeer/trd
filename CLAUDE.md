@@ -492,6 +492,15 @@ trd engine human set --slots N --capital C [--bridge N | --no-bridge] [--max-los
                                       # --atr-exits goes back. 'trd engine human' shows the
                                       # exits and a scorecard of CLOSED human trades (W/L,
                                       # avg win/loss, net $). Backup v16
+                      [--hot-target-pct N]   # HOT-DAY TARGET (SB-2193, migration 041):
+                                      # on a HOT read (market temperature) a human
+                                      # position's target in force is the higher of its
+                                      # stored target and entry x (1 + N/100), so a quick
+                                      # +3% pick runs on a hot day. Default 5, 0 = off.
+                                      # Read every scan: reaches OPEN positions too (the
+                                      # stored target is never rewritten). Sells under rule
+                                      # 'target', reason 'hot-day target'. Let-run positions
+                                      # skip targets anyway. Telegram: /hot N. Backup v17
 trd engine human buy SYM [--note T] [--limit P] [--notify]   # you pick the ENTRY, the engine runs the EXIT
 trd engine human run SYM [--off]      # let it run: skip target + time exit (stop/trail/indicator stay)
 trd engine human resume               # lift the human loss-stop halt
@@ -1082,6 +1091,9 @@ trd bot serve [--passes N]            # Telegram command bot: /add SYM [engines]
                                       # HUMAN slots only — queued to the live home,
                                       # applied as 'human buy' / 'engine close'; the
                                       # broker app approval is the gate. Paper: no orders
+                                      # /hot N (SB-2193): the human hot-day target, queued
+                                      # to the live home, applied as 'human set
+                                      # --hot-target-pct N' (0 = off)
 trd bot check                         # validate the bot's config without taking the poll slot
 trd engine reconcile broker.json [--account NAME] [--compare-cash]
                                       # diff a broker snapshot against what trd believes it holds:

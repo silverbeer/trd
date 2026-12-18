@@ -186,6 +186,7 @@ MENU = [
     ("live", "Live engine right now: ENGINE vs HUMAN, today's P&L"),
     ("buy", "Buy a name into a live HUMAN slot (you approve in your broker app)"),
     ("sell", "Sell a live HUMAN-slot position (you approve in your broker app)"),
+    ("hot", "Hot-day target for HUMAN winners, percent above entry (0 = off)"),
     ("help", "This list"),
 ]
 
@@ -204,6 +205,7 @@ HELP = "\n".join(
         "/live                   right now: worth, today, 🤖 ENGINE and 🧑 HUMAN",
         "/buy SYM                buy SYM into a human slot",
         "/sell SYM               sell a human-slot position",
+        "/hot N                  on a hot day, let human winners run to +N% (0 = off)",
         "",
         "Writes are queued and applied by the next scan (<=5 min during the",
         "session). Reads answer from the last published snapshot, so they are",
@@ -231,6 +233,8 @@ class Command:
     kind: str
     engines: list[EngineTarget]
     symbol: str | None = None
+    # A setting's new value (/hot N, SB-2193).
+    value: str | None = None
 
 
 class ParseError(TrdError):
@@ -276,6 +280,21 @@ def parse(text: str, engines: list[EngineTarget]) -> Command:
             engines=[],
             symbol=symbol,
         )
+
+    if verb == "hot":
+        # Changes how real positions exit: the slash is required, as for orders.
+        if not words[0].startswith("/"):
+            raise ParseError("Settings need the slash: /hot N.")
+        if len(rest) != 1:
+            raise ParseError("/hot takes one percent, e.g. /hot 5 (0 = off)")
+        raw = rest[0].rstrip("%")
+        try:
+            pct = float(raw)
+        except ValueError as exc:
+            raise ParseError(f"{rest[0]!r} is not a percent, e.g. /hot 5") from exc
+        if pct < 0:
+            raise ParseError("/hot cannot be negative; /hot 0 switches it off.")
+        return Command(kind=CommandKind.HUMAN_HOT_TARGET, engines=[], value=raw)
 
     if verb in ("status", "book", "positions", "report"):
         kind = "book" if verb == "positions" else verb
@@ -634,6 +653,22 @@ class CommandBot:
             if live is None:
                 return Reply("No live engine among this bot's engines — nothing queued.")
             command = Command(kind=command.kind, engines=[live], symbol=command.symbol)
+        if command.kind == CommandKind.HUMAN_HOT_TARGET:
+            live = self._live_engine()
+            if live is None:
+                return Reply("No live engine among this bot's engines — nothing queued.")
+            enqueue(
+                live.home,
+                update_id=update_id,
+                kind=command.kind,
+                symbol="",
+                user_id=user_id,
+                value=command.value,
+            )
+            return Reply(
+                f"queued: 🧑 hot-day target {command.value}% → {live.name}\n"
+                f"{_when_applied()}; you'll get a confirmation here."
+            )
         return self._queue(command, update_id=update_id, user_id=user_id)
 
     # ------------------------------------------------------------ reads

@@ -200,6 +200,7 @@ class HumanService:
         stop_pct: Decimal | None = None,
         target_pct: Decimal | None = None,
         atr_exits: bool = False,
+        hot_target_pct: Decimal | None = None,
     ) -> HumanView:
         """Create or change the human sleeve. Only what is passed changes.
 
@@ -209,6 +210,11 @@ class HumanService:
         `stop_pct`/`target_pct` (SB-2189) give the NEXT human buys percent exits;
         `atr_exits` clears both, back to the engine's ATR plan. Open positions
         keep the levels they were opened with.
+
+        `hot_target_pct` (SB-2193): on a hot day a human position's target in
+        force is at least this many percent above its entry; 0 switches it off.
+        Unlike the percent exits it reaches positions already open, since their
+        stored target is never rewritten — it is read at the scan.
         """
         config = self.engine.config()
         account = self.engine.account()
@@ -236,6 +242,8 @@ class HumanService:
             raise TrdError(f"--stop-pct must be above 0 and below {MAX_STOP_PCT}.")
         if target_pct is not None and not (0 < target_pct <= MAX_TARGET_PCT):
             raise TrdError(f"--target-pct must be above 0 and at most {MAX_TARGET_PCT}.")
+        if hot_target_pct is not None and not (0 <= hot_target_pct <= MAX_TARGET_PCT):
+            raise TrdError(f"--hot-target-pct must be between 0 (off) and {MAX_TARGET_PCT}.")
         if atr_exits:
             new_stop_pct = new_target_pct = None
         else:
@@ -303,6 +311,11 @@ class HumanService:
                 halted_at=current.halted_at if current is not None else None,
                 stop_pct=new_stop_pct,
                 target_pct=new_target_pct,
+                hot_target_pct=(
+                    hot_target_pct
+                    if hot_target_pct is not None
+                    else _held(current, "hot_target_pct")
+                ),
             ),
             at,
         )
