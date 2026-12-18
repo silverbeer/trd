@@ -203,3 +203,24 @@ def test_the_block_says_up_or_down_since_live(engine, conn):
     up = win_loss_message(win_loss(engine, MONDAY.date(), worth=capital + D("4")))
     assert "🟢 <b>UP +$4.00" in up
     assert win_loss(engine, MONDAY.date()).money is None  # no worth, no line
+
+
+def test_best_runs_and_green_days():
+    from trd.services.record import _green_days, _longest
+
+    pnls = [D(x) for x in ("1", "2", "0", "3", "-1", "-2", "4")]
+    assert _longest(pnls) == (3, 2)  # the scratch does not break the W run
+    assert _green_days([D("5"), D("1"), D("-2"), D("3"), D("0"), D("4")]) == (2, 2)
+    assert _green_days([]) == (0, 0)
+
+
+def test_the_block_shows_the_run_to_beat_and_green_days(engine, conn):
+    _book(engine, conn)
+    record = win_loss(engine, MONDAY.date())
+    assert (record.buckets[ENGINE].all.best_win_run, record.buckets[ENGINE].all.worst_loss_run) == (
+        1,
+        1,
+    )
+    assert (record.green_days, record.best_green_days) == (1, 1)  # DAY1 net -8, MONDAY +7
+    text = win_loss_message(record)
+    assert "· W1 (best W1)" in text and "📅 Green days: 1 in a row (best 1)" in text

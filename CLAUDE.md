@@ -1061,6 +1061,8 @@ trd engine live-report [--date ISO] [--notify] [--json]
                                       # ✋ by hand (engine trades closed with 'engine close'),
                                       # W/L/scratch, win %, net $, streak, and a first line UP/
                                       # DOWN $ (%) since live = worth vs capital since the first
+                                      # (each streak shows its best run: "W4 (best W9)"; a
+                                      # green-day line counts days whose closes netted > $0)
                                       # fill. Win = booked P&L
                                       # above $0 (dollars, not R). Telegram: /record reads the
                                       # same block from live.json ('record' in live-now --json)

@@ -39,6 +39,9 @@ class Tally(BaseModel):
     # The run the newest trades are on: "W3" = the last three closed above $0.
     # Scratches neither extend nor break it. None = no decided trade yet.
     streak: str | None = None
+    # The longest runs on record (SB-2197): the streak to beat, and the worst.
+    best_win_run: int = 0
+    worst_loss_run: int = 0
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -99,6 +102,10 @@ class WinLoss(BaseModel):
     # The account's worth against its capital since the first fill. None when
     # the caller has no worth (an unpriced position) or the engine no capital.
     money: SinceLive | None = None
+    # Green days: sessions whose closed trades added up above $0, in a row. A
+    # session with no closes (or exactly $0) neither extends nor breaks it.
+    green_days: int = 0
+    best_green_days: int = 0
 
 
 def bucket_of(position: EnginePosition) -> str:
@@ -143,6 +150,13 @@ def win_loss(service: EngineService, on: date, worth: Decimal | None = None) -> 
             outcomes[key].append(pnl)
     for name, record in (*buckets.items(), ("total", total)):
         record.all.streak = _streak(outcomes[name])
+        record.all.best_win_run, record.all.worst_loss_run = _longest(outcomes[name])
+    by_day: dict[date, Decimal] = {}
+    for position in closed:
+        if position.closed_at is not None:
+            day = position.closed_at.date()
+            by_day[day] = by_day.get(day, Decimal(0)) + (position.realized_pnl or Decimal(0))
+    green, best_green = _green_days([by_day[d] for d in sorted(by_day)])
     first = closed[0].closed_at if closed else None
     return WinLoss(
         on=on,
@@ -150,6 +164,8 @@ def win_loss(service: EngineService, on: date, worth: Decimal | None = None) -> 
         buckets=buckets,
         total=total,
         money=money,
+        green_days=green,
+        best_green_days=best_green,
     )
 
 
@@ -164,3 +180,32 @@ def _streak(pnls: list[Decimal]) -> str | None:
             break
         run += 1
     return f"{'W' if winning else 'L'}{run}"
+
+
+def _longest(pnls: list[Decimal]) -> tuple[int, int]:
+    """(longest win run, longest loss run); scratches skipped, as in `_streak`."""
+    best = worst = run = 0
+    winning: bool | None = None
+    for pnl in pnls:
+        if pnl == 0:
+            continue
+        won = pnl > 0
+        run = run + 1 if won == winning else 1
+        winning = won
+        if won:
+            best = max(best, run)
+        else:
+            worst = max(worst, run)
+    return best, worst
+
+
+def _green_days(days: list[Decimal]) -> tuple[int, int]:
+    """(current run of green days, longest run) over sessions with closes."""
+    run = best = 0
+    for net in days:
+        if net > 0:
+            run += 1
+            best = max(best, run)
+        elif net < 0:
+            run = 0
+    return run, best

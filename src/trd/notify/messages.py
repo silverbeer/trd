@@ -1281,15 +1281,25 @@ def win_loss_lines(record: WinLoss) -> list[str]:
             continue
         rate = f" ({bucket.all.win_rate}%)" if bucket.all.win_rate is not None else ""
         streak = f" · {bucket.all.streak}" if bucket.all.streak else ""
+        if bucket.all.best_win_run:
+            streak += f" (best W{bucket.all.best_win_run})"
         lines.append(
             f"{name}: {_tally(bucket.today)} | {_tally(bucket.all)}{rate} · "
             f"{_lusd(bucket.all.net)}{streak}"
         )
     if lines[-1].startswith("🏁"):
         lines.append("No closed trades yet.")
+    elif record.best_green_days:
+        record_day = " — your best run" if record.green_days == record.best_green_days > 1 else ""
+        lines.append(
+            f"📅 Green days: {record.green_days} in a row (best {record.best_green_days})"
+            f"{record_day}"
+        )
     lines.append(
         "<i>Win = closed above $0, loss = below, S = scratch at $0. Streak = the run "
-        "the newest trades are on. By hand = engine trades you closed yourself.</i>"
+        "the newest trades are on; best = the longest ever. Green day = a day whose "
+        "closed trades added up above $0. By hand = engine trades you closed "
+        "yourself.</i>"
     )
     return lines
 
