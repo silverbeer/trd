@@ -25,8 +25,13 @@ FRI_OPEN = datetime(2026, 12, 4, 9, 30)
         (datetime(2026, 12, 3, 10, 0), Window.SESSION),
         (datetime(2026, 12, 3, 16, 0), Window.AFTER_HOURS),  # the bell itself
         (datetime(2026, 12, 3, 19, 59), Window.AFTER_HOURS),
-        (datetime(2026, 12, 3, 20, 0), Window.QUEUED),
+        (datetime(2026, 12, 3, 20, 0), Window.OVERNIGHT),  # into Friday's session
+        (datetime(2026, 12, 4, 3, 59), Window.OVERNIGHT),
+        (datetime(2026, 12, 4, 4, 0), Window.QUEUED),  # overnight ended
         (datetime(2026, 12, 4, 8, 0), Window.QUEUED),  # pre-market
+        (datetime(2026, 12, 4, 21, 0), Window.QUEUED),  # Friday night: no Saturday session
+        (datetime(2026, 12, 6, 20, 30), Window.OVERNIGHT),  # Sunday night into Monday
+        (datetime(2026, 12, 24, 21, 0), Window.QUEUED),  # Christmas Eve: no session next
         (datetime(2026, 12, 25, 17, 0), Window.QUEUED),  # Christmas: no session at all
         (datetime(2026, 12, 24, 13, 30), Window.AFTER_HOURS),  # half-day, after 13:00
         (datetime(2026, 12, 24, 17, 0), Window.QUEUED),  # ... and after 17:00
@@ -71,7 +76,7 @@ def test_the_default_limit_leans_away_from_the_quote_by_the_band():
     ("at", "kwargs", "match"),
     [
         (datetime(2026, 12, 3, 10, 0), {}, "after the close"),
-        (datetime(2026, 12, 3, 21, 0), {}, "after-hours session"),
+        (datetime(2026, 12, 4, 21, 0), {}, "after-hours session"),
         (THU, {"quantity": D("0.5")}, "whole number of shares"),
         (THU, {"limit": D("0")}, "positive"),
     ],
@@ -119,3 +124,36 @@ def test_an_owner_limit_never_rounds_past_what_was_typed():
     buy = order_timing(THU, Side.BUY, D("1"), D("10"), limit=D("10.005"), budget=D("100"))
     sell = order_timing(THU, Side.SELL, D("2"), D("10"), limit=D("10.001"))
     assert buy.limit_price == D("10.00") and sell.limit_price == D("10.01")
+
+
+# ------------------------------------------------------------ overnight (SB-2195)
+
+
+def test_an_overnight_buy_is_a_whole_share_24_hour_market_limit():
+    night = datetime(2026, 12, 17, 20, 30)  # a Thursday night, Friday a session
+    timing = order_timing(night, Side.BUY, D("1.05"), D("29.58"), budget=D("31"))
+    assert timing.window == Window.OVERNIGHT
+    assert timing.quantity == D("1") and timing.limit_price == D("29.73")
+    assert timing.order_type == "limit" and timing.market_hours == "all_day_hours"
+    assert timing.expires_at == datetime(2026, 12, 18, 4, 0)
+
+
+def test_after_midnight_the_overnight_order_lapses_at_four_the_same_day():
+    timing = order_timing(datetime(2026, 12, 18, 1, 0), Side.SELL, D("2"), D("50"))
+    assert timing.window == Window.OVERNIGHT and timing.market_hours == "all_day_hours"
+    assert timing.expires_at == datetime(2026, 12, 18, 4, 0)
+
+
+def test_overnight_a_share_too_dear_or_a_fraction_still_waits_for_the_open():
+    night = datetime(2026, 12, 17, 22, 0)
+    buy = order_timing(night, Side.BUY, D("0.06"), D("490"), budget=D("31"))
+    sell = order_timing(night, Side.SELL, D("0.4"), D("50"))
+    assert buy.window == sell.window == Window.QUEUED
+    assert buy.not_before == datetime(2026, 12, 18, 9, 30)
+
+
+def test_overnight_takes_an_owner_limit():
+    timing = order_timing(
+        datetime(2026, 12, 17, 23, 0), Side.BUY, D("1"), D("29.58"), limit=D("30"), budget=D("31")
+    )
+    assert timing.limit_price == D("30") and timing.market_hours == "all_day_hours"

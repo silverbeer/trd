@@ -468,8 +468,11 @@ trd engine close SYM [--reason TEXT] [--rm] [--notify] [--json]
                                       # Every refusal (and the quote) before any write. Outside the
                                       # session (SB-1964): a WHOLE number of shares between the close
                                       # and 20:00 ET (17:00 after a half-day) = an after-hours LIMIT
-                                      # order (default quote - 0.5%, --limit P overrides); anything
-                                      # else (a fraction, night, weekend, holiday, pre-market) is
+                                      # order (default quote - 0.5%, --limit P overrides); 20:00 to
+                                      # 04:00 into a session day (SB-2195) = the same, on the
+                                      # broker's 24 Hour Market (market_hours all_day_hours, lapses
+                                      # 04:00); anything else (a fraction, Friday night, weekend,
+                                      # a holiday's eve, 04:00 to the open) is
                                       # QUEUED for the next 09:30 open as a market order. Sweeps
                                       # only THIS name's lapsed intents; the rest are the scan's, so
                                       # its expired-exit alert still fires. --rm = also 'engine rm'.
@@ -519,7 +522,10 @@ trd engine human resume               # lift the human loss-stop halt
                                       # the slot (or there is no after-hours session left) the
                                       # fractional buy is QUEUED for the next 09:30 open, sized on
                                       # the price seen now. Broker rule: fractional = market order in
-                                      # regular hours only. ONE capital, two sleeves: --capital is
+                                      # regular hours only. OVERNIGHT (SB-2195): 20:00-04:00 ET
+                                      # into a session day, whole shares go out as an all_day_hours
+                                      # limit order (24 Hour Market), lapsing 04:00; the live
+                                      # runner wakes overnight only while one is open. ONE capital, two sleeves: --capital is
                                       # ADDED to the total; each sleeve its own T+1 ledger + bridge
                                       # (human flows = filled human intents, subtracted from the
                                       # account's — live only, every live txn is an intent fill).

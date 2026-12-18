@@ -392,7 +392,8 @@ def test_a_refused_live_close_writes_nothing_and_never_quotes(engine, conn, prov
 
 @pytest.mark.parametrize(
     "at",
-    [datetime(2024, 9, 14, 10, 0), datetime(2024, 9, 16, 21, 0)],  # Saturday; past 20:00
+    # Saturday; a Friday night (no overnight session into a weekend, SB-2195)
+    [datetime(2024, 9, 14, 10, 0), datetime(2024, 9, 13, 21, 0)],
 )
 def test_a_limit_with_no_after_hours_session_refuses_before_quoting(
     engine, conn, provider, monkeypatch, at

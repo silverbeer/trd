@@ -216,6 +216,13 @@ AFTER_HOURS_CLOSE = time(20, 0)
 EARLY_AFTER_HOURS_CLOSE = time(17, 0)
 
 
+# The broker's 24 Hour Market (SB-2195) trades overnight, 20:00 to 04:00 ET,
+# Sunday night to Friday morning: limit orders for whole shares only. trd uses
+# only the night before a session day, so a holiday's eve has none.
+OVERNIGHT_OPEN = time(20, 0)
+OVERNIGHT_CLOSE = time(4, 0)
+
+
 def is_session_day(d: date) -> bool:
     """A weekday that is not a market holiday, as far as the tables know.
 
