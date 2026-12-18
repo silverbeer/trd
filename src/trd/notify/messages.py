@@ -420,7 +420,15 @@ def rejected_exit_message(ack: OutboxAck, label: str | None = None) -> str:
 def exit_waiting_message(waiting: WaitingExit, minutes: int, label: str | None = None) -> str:
     """A live exit still waiting after `minutes` (SB-1735). Repeated while it
     waits: the push that should have reached the person may never have."""
-    if waiting.status == IntentStatus.AWAITING_APPROVAL:
+    symbol = _h(waiting.symbol)
+    if waiting.human and waiting.status == IntentStatus.AWAITING_APPROVAL:
+        # Your pick, your call (SB-2196): the phone actions, not a pod command.
+        where = (
+            "waiting on YOUR approval in your broker app. Approve to sell; to keep it, "
+            f"decline there AND send /run {symbol} — a decline alone is cancelled and the "
+            "next scan asks again"
+        )
+    elif waiting.status == IntentStatus.AWAITING_APPROVAL:
         where = (
             "waiting on YOUR approval in the broker app. If no request shows there, "
             f"sell by hand and ingest the fill ('{LIVE_POD} engine fills {LIVE_SNAPSHOT}')"
@@ -431,7 +439,7 @@ def exit_waiting_message(waiting: WaitingExit, minutes: int, label: str | None =
     return "\n".join(
         [
             f"🚨 {_live_head(label)} {_why_rule(waiting.rule).upper()} waiting {minutes} min — "
-            f"{_h(waiting.symbol)} @ {_money(waiting.ref_price)} when decided",
+            f"{symbol} @ {_money(waiting.ref_price)} when decided",
             f"{where}. Lapses unfilled at {lapses:%H:%M} ET.",
             f"Why: {_h(waiting.reason)}",
         ]

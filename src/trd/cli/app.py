@@ -5327,6 +5327,41 @@ def engine_human_run(
         )
 
 
+@human_app.command("target")
+def engine_human_target(
+    symbol: Annotated[str, typer.Argument(help="An open human position.")],
+    pct: Annotated[str, typer.Argument(help="Percent above its entry to take profit at.")],
+    as_json: JsonOpt = False,
+) -> None:
+    """Move one human position's profit target to PCT% above its entry (SB-2196).
+
+    Any day, unlike the hot-day target. The stop is untouched. A let-run
+    position keeps the level but skips targets until 'human run SYM --off'.
+    Telegram: /target SYM N.
+    """
+    _use_json(as_json)
+    service = _human_service()
+    try:
+        moved = service.target(symbol, _parse_decimal(pct, "PCT"))
+    except TrdError as exc:
+        _fail(exc)
+        return
+    finally:
+        service.conn.close()
+    if as_json:
+        _emit_json(moved)
+        return
+    console.print(
+        f"{moved.symbol}: target {moved.old_target:.2f} → [bold]{moved.target_price:.2f}[/bold] "
+        f"(+{moved.pct.normalize():f}% over the {moved.entry_price:.2f} entry)."
+    )
+    if moved.let_run:
+        console.print(
+            f"[yellow]{moved.symbol} is set to let run, which skips targets: "
+            f"'trd engine human run {moved.symbol} --off' to use it.[/yellow]"
+        )
+
+
 @human_app.command("hot")
 def engine_human_hot(
     symbol: Annotated[str, typer.Argument(help="An open human position.")],
@@ -5368,7 +5403,7 @@ def engine_human_hot(
     else:
         where = "the sleeve's setting" if clear else "this position only"
         console.print(
-            f"{name}: on a hot day it runs to +{now_in_force.normalize()}% above its entry "
+            f"{name}: on a hot day it runs to +{now_in_force.normalize():f}% above its entry "
             f"({where})."
         )
 

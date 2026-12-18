@@ -60,6 +60,10 @@ class CommandKind:
     HUMAN_SELL = "human_sell"
     # The human sleeve's hot-day target (SB-2193): `value` is the percent, 0 = off.
     HUMAN_HOT_TARGET = "human_hot_target"
+    # One human position's take-profit, any day (SB-2196): `value` is the percent.
+    HUMAN_TARGET = "human_target"
+    # Let one human position run (SB-2196): `value` "on" or "off".
+    HUMAN_RUN = "human_run"
 
 
 # A buy or sell typed in chat is a decision about the price seen when it was
@@ -209,6 +213,10 @@ class CommandQueueService:
                 return AppliedCommand(command, True, self.human_order(command, now))
             if command.kind == CommandKind.HUMAN_HOT_TARGET:
                 return AppliedCommand(command, True, self.hot_target(command, now))
+            if command.kind == CommandKind.HUMAN_TARGET:
+                return AppliedCommand(command, True, self.human_target(command))
+            if command.kind == CommandKind.HUMAN_RUN:
+                return AppliedCommand(command, True, self.human_run(command, now))
             return AppliedCommand(command, False, f"unknown command {command.kind!r}")
         except RateLimitedError as exc:
             # Yahoo's "come back later" is not an answer about the symbol. Four
@@ -372,6 +380,39 @@ class CommandQueueService:
             "past its own target and sells at this many percent above its entry. "
             "Open positions included, from the next scan."
         )
+
+    def human_target(self, command: QueuedCommand) -> str:
+        """/target SYM N from chat: 'trd engine human target SYM N' (SB-2196)."""
+        try:
+            pct = Decimal(command.value or "")
+        except ArithmeticError as exc:
+            raise TrdError(
+                f"/target takes a percent, e.g. /target NVDA 10 — not {command.value!r}."
+            ) from exc
+        moved = HumanService(self.conn, self.provider).target(command.symbol, pct)
+        line = (
+            f"🧑 {moved.symbol}: target {moved.old_target:.2f} → {moved.target_price:.2f} "
+            f"(+{moved.pct.normalize():f}% over the {moved.entry_price:.2f} entry), "
+            "from the next scan."
+        )
+        if moved.let_run:
+            line += (
+                f" It is set to let run, which skips targets: /run {moved.symbol} off to use it."
+            )
+        return line
+
+    def human_run(self, command: QueuedCommand, now: datetime | None = None) -> str:
+        """/run SYM [off] from chat: 'trd engine human run SYM [--off]' (SB-2196)."""
+        on = command.value != "off"
+        HumanService(self.conn, self.provider).let_run(command.symbol, now or datetime.now(), on)
+        if on:
+            return (
+                f"🧑 {command.symbol}: LET RUN — no target or time exit from the next scan; "
+                "the stop, trail and indicator exit still apply. A sell already waiting in "
+                f"your broker app is not withdrawn: decline it there. /run {command.symbol} "
+                "off to go back."
+            )
+        return f"🧑 {command.symbol}: let-run OFF — its target and time exit apply again."
 
     def _join_universe(self, symbol: str, info: InstrumentInfo | None) -> str:
         """A name bought from chat joins the live universe (SB-2105), so the

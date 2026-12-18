@@ -138,6 +138,18 @@ class HumanBuy(BaseModel):
     window: Window = Window.SESSION
 
 
+class HumanTarget(BaseModel):
+    """One human position's take-profit, moved by 'human target' (SB-2196)."""
+
+    symbol: str
+    entry_price: Decimal
+    pct: Decimal
+    old_target: Decimal
+    target_price: Decimal
+    # Let-run skips targets: the level is stored but not in force until it is off.
+    let_run: bool
+
+
 class HumanService:
     def __init__(self, conn: duckdb.DuckDBPyConnection, provider: MarketDataProvider) -> None:
         self.conn = conn
@@ -518,6 +530,37 @@ class HumanService:
                 return sleeve.hot_target() if sleeve is not None else None
             self.engine.hot_targets.set(position.id, pct, at)
             return pct
+        raise TrdError(
+            f"No open human position in {wanted}. 'trd engine human' lists them; a buy "
+            "still waiting for its fill can be set once it has filled."
+        )
+
+    def target(self, symbol: str, pct: Decimal) -> HumanTarget:
+        """Move one human position's take-profit to `pct` percent above its entry
+        (SB-2196), any day. The stop is untouched. A let-run position keeps the
+        new level but skips targets until let-run is switched off."""
+        if not (0 < pct <= MAX_TARGET_PCT):
+            raise TrdError(f"A target must be above 0 and at most {MAX_TARGET_PCT} percent.")
+        account = self.engine.account()
+        wanted = symbol.upper()
+        for position, instrument in self.engine.positions.list_open(account.id):
+            if instrument.symbol.upper() != wanted:
+                continue
+            if not is_human(position.strategy):
+                raise TrdError(
+                    f"{instrument.symbol} is an engine position. Moving a target is for human "
+                    "slots: overriding a rule's exit would blur what the rule is measured on."
+                )
+            level = (position.entry_price * (1 + pct / 100)).quantize(Decimal("0.0001"))
+            self.engine.positions.set_target(position.id, level)
+            return HumanTarget(
+                symbol=instrument.symbol,
+                entry_price=position.entry_price,
+                pct=pct,
+                old_target=position.target_price,
+                target_price=level,
+                let_run=position.id in self.engine.let_run.ids(),
+            )
         raise TrdError(
             f"No open human position in {wanted}. 'trd engine human' lists them; a buy "
             "still waiting for its fill can be set once it has filled."

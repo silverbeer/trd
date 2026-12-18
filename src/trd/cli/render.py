@@ -4590,19 +4590,19 @@ def human_renderables(view: HumanView) -> list[RenderableType]:
     guard_rows: list[Row] = [
         (
             "exits",
-            f"stop -{pct[0].normalize()}% · target +{pct[1].normalize()}%"
+            f"stop -{pct[0].normalize():f}% · target +{pct[1].normalize():f}%"
             if pct is not None
             else "engine plan (ATR)",
         ),
         (
             "hot day",
             (
-                f"target at least +{sleeve.hot_target().normalize()}%"
+                f"target at least +{sleeve.hot_target().normalize():f}%"
                 if sleeve.hot_target() > 0
                 else "off"
             )
             + "".join(
-                f" · {sym} {'+' + str(pct.normalize()) + '%' if pct > 0 else 'off'}"
+                f" · {sym} {f'+{pct.normalize():f}%' if pct > 0 else 'off'}"
                 for sym, pct in sorted(view.hot_targets.items())
             ),
         ),

@@ -187,6 +187,8 @@ MENU = [
     ("buy", "Buy a name into a live HUMAN slot (you approve in your broker app)"),
     ("sell", "Sell a live HUMAN-slot position (you approve in your broker app)"),
     ("hot", "Hot-day target for HUMAN winners, percent above entry (0 = off)"),
+    ("target", "Move one HUMAN position's profit target: /target SYM N (percent)"),
+    ("run", "Let one HUMAN position run (no target): /run SYM, /run SYM off"),
     ("help", "This list"),
 ]
 
@@ -207,6 +209,8 @@ HELP = "\n".join(
         "/sell SYM               sell a human-slot position",
         "/hot N                  on a hot day, let human winners run to +N% (0 = off)",
         "/hot SYM N | SYM off    the same for one human position, or back to /hot N",
+        "/target SYM N           move one human position's target to +N% over entry",
+        "/run SYM | SYM off      let one human position run (no target or time exit)",
         "",
         "Writes are queued and applied by the next scan (<=5 min during the",
         "session). Reads answer from the last published snapshot, so they are",
@@ -308,6 +312,34 @@ def parse(text: str, engines: list[EngineTarget]) -> Command:
         if pct < 0:
             raise ParseError("/hot cannot be negative; 0 switches it off.")
         return Command(kind=CommandKind.HUMAN_HOT_TARGET, engines=[], symbol=symbol, value=raw)
+
+    if verb in ("target", "run"):
+        # Changes how a real position exits: the slash is required (SB-2196).
+        usage = (
+            "/target SYM N — e.g. /target NVDA 10"
+            if verb == "target"
+            else "/run SYM or /run SYM off"
+        )
+        if not words[0].startswith("/"):
+            raise ParseError(f"Settings need the slash: {usage}.")
+        if not rest or len(rest) > 2 or (verb == "target" and len(rest) != 2):
+            raise ParseError(f"Usage: {usage}")
+        symbol = rest[0].upper()
+        if not SYMBOL.match(symbol):
+            raise ParseError(f"{rest[0]!r} does not look like a symbol. {usage}")
+        if verb == "run":
+            flag = rest[1].lower() if len(rest) == 2 else "on"
+            if flag not in ("on", "off"):
+                raise ParseError(f"Usage: {usage}")
+            return Command(kind=CommandKind.HUMAN_RUN, engines=[], symbol=symbol, value=flag)
+        raw = rest[1].rstrip("%")
+        try:
+            pct = float(raw)
+        except ValueError as exc:
+            raise ParseError(f"{rest[1]!r} is not a percent. {usage}") from exc
+        if pct <= 0:
+            raise ParseError("/target must be above 0 — it is a percent over the entry.")
+        return Command(kind=CommandKind.HUMAN_TARGET, engines=[], symbol=symbol, value=raw)
 
     if verb in ("status", "book", "positions", "report"):
         kind = "book" if verb == "positions" else verb
@@ -685,6 +717,27 @@ class CommandBot:
             )
             return Reply(
                 f"queued: 🧑 hot-day target {what} → {live.name}\n"
+                f"{_when_applied()}; you'll get a confirmation here."
+            )
+        if command.kind in (CommandKind.HUMAN_TARGET, CommandKind.HUMAN_RUN):
+            live = self._live_engine()
+            if live is None:
+                return Reply("No live engine among this bot's engines — nothing queued.")
+            enqueue(
+                live.home,
+                update_id=update_id,
+                kind=command.kind,
+                symbol=command.symbol or "",
+                user_id=user_id,
+                value=command.value,
+            )
+            what = (
+                f"target {command.symbol} +{command.value}%"
+                if command.kind == CommandKind.HUMAN_TARGET
+                else f"let run {command.symbol} {command.value}"
+            )
+            return Reply(
+                f"queued: 🧑 {what} → {live.name}\n"
                 f"{_when_applied()}; you'll get a confirmation here."
             )
         return self._queue(command, update_id=update_id, user_id=user_id)
