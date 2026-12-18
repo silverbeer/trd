@@ -206,6 +206,7 @@ HELP = "\n".join(
         "/buy SYM                buy SYM into a human slot",
         "/sell SYM               sell a human-slot position",
         "/hot N                  on a hot day, let human winners run to +N% (0 = off)",
+        "/hot SYM N | SYM off    the same for one human position, or back to /hot N",
         "",
         "Writes are queued and applied by the next scan (<=5 min during the",
         "session). Reads answer from the last published snapshot, so they are",
@@ -285,16 +286,28 @@ def parse(text: str, engines: list[EngineTarget]) -> Command:
         # Changes how real positions exit: the slash is required, as for orders.
         if not words[0].startswith("/"):
             raise ParseError("Settings need the slash: /hot N.")
-        if len(rest) != 1:
-            raise ParseError("/hot takes one percent, e.g. /hot 5 (0 = off)")
-        raw = rest[0].rstrip("%")
+        # /hot N = every human position; /hot SYM N = one (SB-2194), and
+        # /hot SYM off returns that one to the sleeve's setting.
+        usage = "/hot N, /hot SYM N or /hot SYM off — e.g. /hot 5, /hot NVDA 8"
+        if len(rest) not in (1, 2):
+            raise ParseError(f"Usage: {usage} (0 = off)")
+        symbol = None
+        if len(rest) == 2:
+            symbol = rest[0].upper()
+            if not SYMBOL.match(symbol):
+                raise ParseError(f"{rest[0]!r} does not look like a symbol. {usage}")
+        raw = rest[-1].rstrip("%")
+        if symbol is not None and raw.lower() in ("off", "clear", "default"):
+            return Command(
+                kind=CommandKind.HUMAN_HOT_TARGET, engines=[], symbol=symbol, value="off"
+            )
         try:
             pct = float(raw)
         except ValueError as exc:
-            raise ParseError(f"{rest[0]!r} is not a percent, e.g. /hot 5") from exc
+            raise ParseError(f"{rest[-1]!r} is not a percent. {usage}") from exc
         if pct < 0:
-            raise ParseError("/hot cannot be negative; /hot 0 switches it off.")
-        return Command(kind=CommandKind.HUMAN_HOT_TARGET, engines=[], value=raw)
+            raise ParseError("/hot cannot be negative; 0 switches it off.")
+        return Command(kind=CommandKind.HUMAN_HOT_TARGET, engines=[], symbol=symbol, value=raw)
 
     if verb in ("status", "book", "positions", "report"):
         kind = "book" if verb == "positions" else verb
@@ -661,12 +674,17 @@ class CommandBot:
                 live.home,
                 update_id=update_id,
                 kind=command.kind,
-                symbol="",
+                symbol=command.symbol or "",
                 user_id=user_id,
                 value=command.value,
             )
+            what = (
+                f"{command.symbol} back to the sleeve's"
+                if command.value == "off"
+                else f"{command.symbol + ' ' if command.symbol else ''}{command.value}%"
+            )
             return Reply(
-                f"queued: 🧑 hot-day target {command.value}% → {live.name}\n"
+                f"queued: 🧑 hot-day target {what} → {live.name}\n"
                 f"{_when_applied()}; you'll get a confirmation here."
             )
         return self._queue(command, update_id=update_id, user_id=user_id)

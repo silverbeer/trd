@@ -4595,9 +4595,15 @@ def human_renderables(view: HumanView) -> list[RenderableType]:
         ),
         (
             "hot day",
-            f"target at least +{sleeve.hot_target().normalize()}%"
-            if sleeve.hot_target() > 0
-            else "off",
+            (
+                f"target at least +{sleeve.hot_target().normalize()}%"
+                if sleeve.hot_target() > 0
+                else "off"
+            )
+            + "".join(
+                f" · {sym} {'+' + str(pct.normalize()) + '%' if pct > 0 else 'off'}"
+                for sym, pct in sorted(view.hot_targets.items())
+            ),
         ),
         ("loss stop", f"-{fmt_money(sleeve.max_loss)}" if sleeve.max_loss else "off"),
         ("status", "[red]halted[/red]" if sleeve.halted else "[green]buying[/green]"),

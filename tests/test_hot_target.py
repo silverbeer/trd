@@ -82,7 +82,7 @@ def test_backup_round_trips_the_hot_target(engine, human, conn, provider, tmp_pa
     _sleeve(engine, human, conn, provider, "AAA")
     human.set(MONDAY, hot_target_pct=D("8"))
     data = export_data(conn)
-    assert data["version"] == 17
+    assert data["version"] == 18
     from trd.db.connection import connect
 
     other = connect(tmp_path / "restored.duckdb")
@@ -176,3 +176,88 @@ def test_the_drain_applies_hot_like_the_cli(engine, human, conn, provider):
 
     off = service.apply(command.model_copy(update={"value": "0"}), now=MONDAY)
     assert off.ok and "OFF" in off.message
+
+
+# --------------------------------------------------------- per stock (SB-2194)
+
+
+def test_one_position_overrides_the_sleeve(engine, human, conn, provider):
+    _quick(engine, human, conn, provider)
+    assert human.hot("AAA", MONDAY, D(8)) == D(8)
+    assert human.view().hot_targets == {"AAA": D(8)}
+
+    _day(provider, "106")  # past the sleeve's +5%, short of AAA's +8%
+    _, sells = _sells(engine)
+    assert sells == []
+
+    _day(provider, "108.1")
+    _, sells = _sells(engine)
+    assert [s.rule for s in sells] == ["target"] and "+8%" in sells[0].reason
+
+
+def test_clearing_returns_to_the_sleeve(engine, human, conn, provider):
+    _quick(engine, human, conn, provider)
+    human.hot("AAA", MONDAY, D(8))
+    assert human.hot("AAA", MONDAY, None) == D(5)
+    assert human.view().hot_targets == {}
+    _day(provider, "105.2")
+    _, sells = _sells(engine)
+    assert [s.rule for s in sells] == ["target"]
+
+
+def test_zero_switches_it_off_for_that_position_only(engine, human, conn, provider):
+    _quick(engine, human, conn, provider)
+    human.hot("AAA", MONDAY, D(0))
+    _day(provider, "104")
+    _, sells = _sells(engine)
+    assert [s.rule for s in sells] == ["target"]  # its own +3%, hot day or not
+
+
+def test_per_stock_is_human_only_and_needs_an_open_position(engine, human, conn, provider):
+    from .test_engine_live import _filled_position
+
+    _sleeve(engine, human, conn, provider, "AAA", "BBB")
+    with pytest.raises(TrdError, match="No open human position"):
+        human.hot("AAA", MONDAY, D(8))
+    _filled_position(engine, conn, "BBB")
+    with pytest.raises(TrdError, match="engine position"):
+        human.hot("BBB", MONDAY, D(8))
+
+
+def test_backup_round_trips_a_per_stock_target(engine, human, conn, provider, tmp_path):
+    _quick(engine, human, conn, provider)
+    human.hot("AAA", MONDAY, D(9))
+    data = export_data(conn)
+    from trd.db.connection import connect
+
+    other = connect(tmp_path / "restored.duckdb")
+    restore_data(other, data)
+    assert HumanService(other, provider).view().hot_targets == {"AAA": D(9)}
+
+
+def test_hot_sym_parses(live_homes):
+    one = parse("/hot nvda 8", live_homes)
+    assert (one.symbol, one.value) == ("NVDA", "8")
+    off = parse("/hot NVDA off", live_homes)
+    assert (off.symbol, off.value) == ("NVDA", "off")
+    for bad in ("/hot NVDA", "/hot ../x 8", "/hot NVDA x", "/hot 8 off"):
+        with pytest.raises(ParseError):
+            parse(bad, live_homes)
+
+
+def test_the_drain_applies_hot_sym(engine, human, conn, provider):
+    _quick(engine, human, conn, provider)
+    service = CommandQueueService(conn, provider)
+    command = QueuedCommand(
+        update_id=2,
+        kind=CommandKind.HUMAN_HOT_TARGET,
+        symbol="AAA",
+        value="8",
+        user_id=ME,
+        queued_at=MONDAY,
+    )
+    result = service.apply(command, now=MONDAY)
+    assert result.ok and "+8%" in result.message and "this position only" in result.message
+    back = service.apply(command.model_copy(update={"value": "off"}), now=MONDAY)
+    assert back.ok and "+5%" in back.message and "sleeve" in back.message
+    assert human.view().hot_targets == {}

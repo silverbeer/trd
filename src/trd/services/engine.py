@@ -112,6 +112,7 @@ from trd.repos.engine import (
     EnginePositionRepo,
     EngineRunRepo,
     EngineSignalRepo,
+    HotTargetRepo,
     LetRunRepo,
     OrderIntentRepo,
 )
@@ -561,6 +562,7 @@ class EngineService:
         self.guards = GuardService(conn)
         self.humans = EngineHumanRepo(conn)
         self.let_run = LetRunRepo(conn)
+        self.hot_targets = HotTargetRepo(conn)
 
     # ---------------------------------------------------------------- setup
 
@@ -1297,6 +1299,8 @@ class EngineService:
         let_run = self.let_run.ids()
         laggard_spy = self._laggard_spy(config, result.temperature, now)
         hot_target = self._hot_target(account, result.temperature)
+        # Per-position overrides (SB-2194), read only on a hot pass.
+        hot_overrides = self.hot_targets.all() if hot_target is not None else {}
         for position, instrument in open_positions:
             stored = source.stored(instrument.id)
             quote = quotes.get(instrument.symbol)
@@ -1317,9 +1321,13 @@ class EngineService:
             # A human winner on a hot day runs past its stored target to the
             # hot-day level (SB-2193): the stored target is skipped and asked
             # again below at the higher of the two. Let-run already skips it.
+            pct = hot_overrides.get(position.id, hot_target) if hot_target is not None else None
             hot_level = (
-                live.entry_price * (1 + hot_target / 100)
-                if hot_target > 0 and is_human(position.strategy) and position.id not in let_run
+                live.entry_price * (1 + pct / 100)
+                if pct is not None
+                and pct > 0
+                and is_human(position.strategy)
+                and position.id not in let_run
                 else None
             )
             if hot_level is not None and hot_level > live.target_price:
@@ -1340,7 +1348,7 @@ class EngineService:
                 decision = ExitDecision(
                     rule=HOT_TARGET_RULE,
                     reason=(
-                        f"hot-day target: {price:.2f} reached +{hot_target.normalize()}% "
+                        f"hot-day target: {price:.2f} reached +{(pct or Decimal(0)).normalize()}% "
                         f"({hot_level:.2f}) — let run past the {live.target_price:.2f} target"
                     ),
                     level=hot_level,
@@ -1412,13 +1420,16 @@ class EngineService:
             result.closed.append(fill)
         return closed_ids
 
-    def _hot_target(self, account: Account, temperature: MarketTemperature | None) -> Decimal:
+    def _hot_target(
+        self, account: Account, temperature: MarketTemperature | None
+    ) -> Decimal | None:
         """The human sleeve's hot-day target in percent when this pass reads HOT,
-        else 0 (SB-2193). No sleeve = 0: there are no human positions."""
+        else None (SB-2193). No sleeve = None: there are no human positions. A
+        position's own override (SB-2194) is applied by the caller."""
         if temperature is None or temperature.label != Temperature.HOT:
-            return Decimal(0)
+            return None
         sleeve = self.humans.get(account.id)
-        return sleeve.hot_target() if sleeve is not None else Decimal(0)
+        return sleeve.hot_target() if sleeve is not None else None
 
     @staticmethod
     def _laggard_spy(

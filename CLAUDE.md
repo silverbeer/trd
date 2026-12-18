@@ -501,6 +501,12 @@ trd engine human set --slots N --capital C [--bridge N | --no-bridge] [--max-los
                                       # stored target is never rewritten). Sells under rule
                                       # 'target', reason 'hot-day target'. Let-run positions
                                       # skip targets anyway. Telegram: /hot N. Backup v17
+trd engine human hot SYM N | --clear  # ONE human position's hot-day target (SB-2194,
+                                      # migration 042, engine_position_hot_target),
+                                      # overriding the sleeve's; 0 = off for that name,
+                                      # --clear = back to the sleeve's. Telegram: /hot SYM N,
+                                      # /hot SYM off. Shown on the human view's 'hot day'
+                                      # row; carried per position in backup v18
 trd engine human buy SYM [--note T] [--limit P] [--notify]   # you pick the ENTRY, the engine runs the EXIT
 trd engine human run SYM [--off]      # let it run: skip target + time exit (stop/trail/indicator stay)
 trd engine human resume               # lift the human loss-stop halt
