@@ -28,7 +28,7 @@ from trd.errors import TrdError
 from trd.models import EngineMode, SizingMode
 from trd.repos.engine import DEFAULT_EARNINGS_BLACKOUT_DAYS
 
-BACKUP_VERSION = 17
+BACKUP_VERSION = 18
 # v1 predates exit triggers and the engine; v2 keyed engine signals by bar date and
 # dropped the engine config fields added after it; v3 predates the point-in-time
 # earnings archive; v4 predates recorded income; v5 predates live-engine order
@@ -60,8 +60,10 @@ BACKUP_VERSION = 17
 # sleeve's percent exits (SB-2189) — old code would restore it on the ATR plan, and
 # the next pick would hold for days where its owner asked for a quick exit. v17:
 # the human sleeve's hot-day target (SB-2193) — old code would restore it at the
-# default, quietly undoing an owner's override.
-SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)
+# default, quietly undoing an owner's override. v18: per-position hot-day targets
+# (SB-2194) — old code would drop them and a name set to run further would sell
+# at the sleeve's level.
+SUPPORTED_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
 
 
 class BackupStats(BaseModel):
@@ -320,18 +322,20 @@ def export_data(conn: duckdb.DuckDBPyConnection) -> dict:
             "exit_rule": r[16],
             "signal_bar_ts": _iso(r[17]),
             "let_run": r[18] is not None,
+            "hot_target_pct": str(r[19]) if r[19] is not None else None,
         }
         for r in rows(
             """
             SELECT a.name, i.symbol, p.strategy, p.opened_at, p.entry_price, p.quantity,
                    p.stop_price, p.target_price, p.atr_at_entry, p.trail_high, p.bars_held,
                    p.last_bar_date, p.status, p.closed_at, p.exit_price, p.exit_reason,
-                   p.exit_rule, s.bar_ts, lr.set_at
+                   p.exit_rule, s.bar_ts, lr.set_at, ht.hot_target_pct
             FROM engine_position p
             JOIN account_named a ON a.id=p.account_id
             JOIN instrument i ON i.id=p.instrument_id
             LEFT JOIN engine_signal s ON s.id=p.signal_id
             LEFT JOIN engine_position_let_run lr ON lr.position_id=p.id
+            LEFT JOIN engine_position_hot_target ht ON ht.position_id=p.id
             ORDER BY p.opened_at, p.id
             """
         )
@@ -1008,6 +1012,12 @@ def restore_data(conn: duckdb.DuckDBPyConnection, data: dict) -> BackupStats:
             conn.execute(
                 "INSERT INTO engine_position_let_run (position_id, set_at) VALUES (?, ?)",
                 [row[0], datetime.now()],
+            )
+        if position.get("hot_target_pct") is not None:  # v18
+            conn.execute(
+                "INSERT INTO engine_position_hot_target (position_id, hot_target_pct, set_at) "
+                "VALUES (?, ?, ?)",
+                [row[0], Decimal(position["hot_target_pct"]), datetime.now()],
             )
 
     # v5 and older carry no intents: restored as none, which is what they had.

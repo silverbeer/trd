@@ -116,6 +116,8 @@ class HumanView(BaseModel):
     open_buys: int = 0
     positions: list[PositionRow] = []
     let_run: list[str] = []
+    # Per-position hot-day targets (SB-2194), symbol -> percent; 0 = off for it.
+    hot_targets: dict[str, Decimal] = {}
     realized: Decimal = Decimal(0)
     unrealized: Decimal = Decimal(0)
     scorecard: HumanScorecard = HumanScorecard()
@@ -152,6 +154,7 @@ class HumanService:
             raise TrdError(LIVE_ONLY)
         rows = [r for r in self.engine.position_rows() if is_human(r.position.strategy)]
         let_run = self.engine.let_run.ids()
+        overrides = self.engine.hot_targets.all()
         realized, unrealized = self.engine.guards.book_pnl(account, human=True)
         return HumanView(
             account=account.name,
@@ -167,6 +170,11 @@ class HumanService:
             open_buys=self._open_buys(account.id),
             positions=rows,
             let_run=[r.instrument.symbol for r in rows if r.position.id in let_run],
+            hot_targets={
+                r.instrument.symbol: overrides[r.position.id]
+                for r in rows
+                if r.position.id in overrides
+            },
             realized=realized,
             unrealized=unrealized,
             scorecard=self._scorecard(account.id),
@@ -486,6 +494,33 @@ class HumanService:
         raise TrdError(
             f"No open human position in {wanted}. 'trd engine human' lists them; a buy "
             "still waiting for its fill can be flagged once it has filled."
+        )
+
+    def hot(self, symbol: str, at: datetime, pct: Decimal | None) -> Decimal | None:
+        """Set one human position's hot-day target (SB-2194), overriding the
+        sleeve's; `pct` None clears it back to the sleeve's. 0 = off for this
+        position. Returns the setting now in force for it."""
+        if pct is not None and not (0 <= pct <= MAX_TARGET_PCT):
+            raise TrdError(f"A hot-day target must be between 0 (off) and {MAX_TARGET_PCT}.")
+        account = self.engine.account()
+        wanted = symbol.upper()
+        for position, instrument in self.engine.positions.list_open(account.id):
+            if instrument.symbol.upper() != wanted:
+                continue
+            if not is_human(position.strategy):
+                raise TrdError(
+                    f"{instrument.symbol} is an engine position. The hot-day target is for "
+                    "human slots."
+                )
+            if pct is None:
+                self.engine.hot_targets.clear(position.id)
+                sleeve = self.engine.humans.get(account.id)
+                return sleeve.hot_target() if sleeve is not None else None
+            self.engine.hot_targets.set(position.id, pct, at)
+            return pct
+        raise TrdError(
+            f"No open human position in {wanted}. 'trd engine human' lists them; a buy "
+            "still waiting for its fill can be set once it has filled."
         )
 
     def resume(self, at: datetime) -> EngineHuman:

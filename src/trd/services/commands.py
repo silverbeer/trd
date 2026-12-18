@@ -338,6 +338,27 @@ class CommandQueueService:
     def hot_target(self, command: QueuedCommand, now: datetime | None = None) -> str:
         """/hot N from chat: the human sleeve's hot-day target, as
         'trd engine human set --hot-target-pct N' sets it (SB-2193)."""
+        human = HumanService(self.conn, self.provider)
+        moment = now or datetime.now()
+        if command.symbol:
+            # One position (SB-2194); "off" returns it to the sleeve's setting.
+            pct_or_none = None
+            if command.value != "off":
+                try:
+                    pct_or_none = Decimal(command.value or "")
+                except ArithmeticError as exc:
+                    raise TrdError(f"/hot takes a percent — not {command.value!r}.") from exc
+            level = human.hot(command.symbol, moment, pct_or_none)
+            if level is None or level <= 0:
+                return (
+                    f"🧑 {command.symbol}: hot-day target OFF — it sells at its own target, "
+                    "hot day or not."
+                )
+            where = "the sleeve's setting" if pct_or_none is None else "this position only"
+            return (
+                f"🧑 {command.symbol}: on a hot day it runs to +{level.normalize():f}% above "
+                f"its entry ({where}), from the next scan."
+            )
         try:
             pct = Decimal(command.value or "")
         except ArithmeticError as exc:

@@ -1033,6 +1033,38 @@ class EngineHumanRepo:
         return found
 
 
+class HotTargetRepo:
+    """Per-position hot-day targets on human positions (migration 042, SB-2194)."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self.conn = conn
+
+    def all(self) -> dict[int, Decimal]:
+        rows = self.conn.execute(
+            "SELECT position_id, hot_target_pct FROM engine_position_hot_target"
+        ).fetchall()
+        return {int(r[0]): Decimal(r[1]) for r in rows}
+
+    def set(self, position_id: int, pct: Decimal, at: datetime) -> None:
+        self.conn.execute(
+            "DELETE FROM engine_position_hot_target WHERE position_id = ?", [position_id]
+        )
+        self.conn.execute(
+            "INSERT INTO engine_position_hot_target (position_id, hot_target_pct, set_at) "
+            "VALUES (?, ?, ?)",
+            [position_id, pct, at],
+        )
+
+    def clear(self, position_id: int) -> bool:
+        """Back to the sleeve's setting. False when there was no override."""
+        if position_id not in self.all():
+            return False
+        self.conn.execute(
+            "DELETE FROM engine_position_hot_target WHERE position_id = ?", [position_id]
+        )
+        return True
+
+
 class LetRunRepo:
     """Human positions flagged "let it run" (migration 037)."""
 

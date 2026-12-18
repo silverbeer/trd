@@ -5327,6 +5327,52 @@ def engine_human_run(
         )
 
 
+@human_app.command("hot")
+def engine_human_hot(
+    symbol: Annotated[str, typer.Argument(help="An open human position.")],
+    pct: Annotated[
+        str | None,
+        typer.Argument(help="Percent above its entry it runs to on a hot day (0 = off)."),
+    ] = None,
+    clear: Annotated[
+        bool, typer.Option("--clear", help="Back to the sleeve's hot-day target.")
+    ] = False,
+    as_json: JsonOpt = False,
+) -> None:
+    """One human position's hot-day target, overriding the sleeve's (SB-2194).
+
+    On a hot day the position sells at this many percent above its entry instead
+    of at its own target (the higher of the two). 0 = off for this name; --clear
+    returns it to 'trd engine human set --hot-target-pct'. Telegram: /hot SYM N.
+    """
+    _use_json(as_json)
+    if (pct is None) == (not clear):
+        _fail(TrdError("Give a percent (e.g. 'trd engine human hot NVDA 8') or --clear."))
+        return
+    service = _human_service()
+    try:
+        now_in_force = service.hot(
+            symbol, datetime.now(), None if clear else _decimal_opt(pct, "PCT")
+        )
+    except TrdError as exc:
+        _fail(exc)
+        return
+    finally:
+        service.conn.close()
+    name = symbol.upper()
+    if as_json:
+        _emit_json({"symbol": name, "cleared": clear, "hot_target_pct": now_in_force})
+        return
+    if now_in_force is None or now_in_force <= 0:
+        console.print(f"{name}: hot-day target OFF — it sells at its own target, hot day or not.")
+    else:
+        where = "the sleeve's setting" if clear else "this position only"
+        console.print(
+            f"{name}: on a hot day it runs to +{now_in_force.normalize()}% above its entry "
+            f"({where})."
+        )
+
+
 @human_app.command("resume")
 def engine_human_resume(as_json: JsonOpt = False) -> None:
     """Lift the human sleeve's loss-stop halt. The next human buy re-checks it."""
