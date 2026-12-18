@@ -175,3 +175,31 @@ def test_record_before_a_snapshot_or_without_one_says_so(live_bot, live_homes):
     assert "no live snapshot yet" in live_bot._record()
     (live_homes[1].home / "live.json").write_text(json.dumps({"message": "m"}))
     assert "no record" in live_bot._record()
+
+
+def test_the_block_says_up_or_down_since_live(engine, conn):
+    from trd.models import Side
+    from trd.repos import TransactionRepo
+
+    _book(engine, conn)
+    instrument = InstrumentRepo(conn).get_by_symbol("AAA")
+    assert instrument is not None
+    TransactionRepo(conn).insert(
+        account_id=engine.account().id,
+        instrument_id=instrument.id,
+        side=Side.BUY,
+        quantity=D("1"),
+        price=D("100"),
+        fees=D(0),
+        executed_at=DAY1 - timedelta(days=30),
+        note="fill",
+    )
+    capital = engine.config().capital
+    assert capital is not None
+    down = win_loss(engine, MONDAY.date(), worth=capital - D("2.5"))
+    assert down.money is not None and down.money.change == D("-2.5")
+    text = win_loss_message(down)
+    assert "🔴 <b>DOWN -$2.50" in text and "since live" in text
+    up = win_loss_message(win_loss(engine, MONDAY.date(), worth=capital + D("4")))
+    assert "🟢 <b>UP +$4.00" in up
+    assert win_loss(engine, MONDAY.date()).money is None  # no worth, no line

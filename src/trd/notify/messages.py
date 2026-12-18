@@ -1262,8 +1262,18 @@ def _tally(t: Tally) -> str:
 
 def win_loss_lines(record: WinLoss) -> list[str]:
     """The W/L block (SB-2197): each bucket today and since the first close."""
+    lines: list[str] = []
+    money = record.money
+    if money is not None:
+        icon = "🟢" if money.change > 0 else ("🔴" if money.change < 0 else "⚪")
+        word = "UP" if money.change > 0 else ("DOWN" if money.change < 0 else "FLAT")
+        lines.append(
+            f"{icon} <b>{word} {_lusd(money.change)} ({_lpc(money.change_pct)})</b> since live "
+            f"{money.started:%b %-d} — {_lusd(money.worth, signed=False)} on "
+            f"{_lusd(money.capital, signed=False)} capital"
+        )
     since = f"{record.since:%b %-d}" if record.since else "start"
-    lines = [f"🏁 <b>Wins vs losses</b> · today | since {since}"]
+    lines.append(f"🏁 <b>Wins vs losses</b> · today | since {since}")
     rows = [*_RECORD_ROWS, ("total", "Σ All")]
     for key, name in rows:
         bucket = record.total if key == "total" else record.buckets[key]
@@ -1275,7 +1285,7 @@ def win_loss_lines(record: WinLoss) -> list[str]:
             f"{name}: {_tally(bucket.today)} | {_tally(bucket.all)}{rate} · "
             f"{_lusd(bucket.all.net)}{streak}"
         )
-    if len(lines) == 1:
+    if lines[-1].startswith("🏁"):
         lines.append("No closed trades yet.")
     lines.append(
         "<i>Win = closed above $0, loss = below, S = scratch at $0. Streak = the run "

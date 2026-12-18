@@ -307,7 +307,7 @@ def live_report(
         closed_today=closed,
         unfilled_today=unfilled,
         temperature=_temperature_on(service, on),
-        record=win_loss(service, on),
+        record=win_loss(service, on, worth=day.live_worth),
     )
 
 

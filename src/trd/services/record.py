@@ -72,12 +72,33 @@ class BucketRecord(BaseModel):
     all: Tally
 
 
+class SinceLive(BaseModel):
+    """Up or down since the engine went live: worth now against the capital."""
+
+    started: date
+    capital: Decimal
+    worth: Decimal
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def change(self) -> Decimal:
+        return self.worth - self.capital
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def change_pct(self) -> Decimal | None:
+        return self.change / self.capital * 100 if self.capital else None
+
+
 class WinLoss(BaseModel):
     on: date
     # The first close on record: "since start" means since this.
     since: date | None = None
     buckets: dict[str, BucketRecord]
     total: BucketRecord
+    # The account's worth against its capital since the first fill. None when
+    # the caller has no worth (an unpriced position) or the engine no capital.
+    money: SinceLive | None = None
 
 
 def bucket_of(position: EnginePosition) -> str:
@@ -88,9 +109,19 @@ def bucket_of(position: EnginePosition) -> str:
     return ENGINE
 
 
-def win_loss(service: EngineService, on: date) -> WinLoss:
-    """Every closed trade on this engine, through `on`, oldest first."""
+def win_loss(service: EngineService, on: date, worth: Decimal | None = None) -> WinLoss:
+    """Every closed trade on this engine, through `on`, oldest first. `worth`
+    is the account's worth now (capital + realized + unrealized), as the caller
+    already priced it; with it the record says how far up or down it is since
+    the first fill."""
     account = service.account()
+    capital = service.config().capital
+    fills = service.txns.list_chronological(account.id)
+    money = (
+        SinceLive(started=fills[0].executed_at.date(), capital=capital, worth=worth)
+        if worth is not None and capital and fills
+        else None
+    )
     closed = sorted(
         (
             p
@@ -118,6 +149,7 @@ def win_loss(service: EngineService, on: date) -> WinLoss:
         since=first.date() if first is not None else None,
         buckets=buckets,
         total=total,
+        money=money,
     )
 
 

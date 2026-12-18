@@ -3351,7 +3351,7 @@ def engine_live_now(
     message = live_now_message(snapshot, label)
     if as_json:
         # The bot's /record reads 'record' from the published live.json (SB-2197).
-        record = win_loss(service, now.date())
+        record = win_loss(service, now.date(), worth=snapshot.worth)
         _emit_json(
             {
                 "message": message,
