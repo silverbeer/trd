@@ -491,6 +491,10 @@ def is_human(strategy: str | None) -> bool:
     return strategy == HUMAN_STRATEGY
 
 
+# A human position's target on a hot day, percent above its entry (SB-2193).
+DEFAULT_HOT_TARGET_PCT = Decimal(5)
+
+
 class EngineHuman(BaseModel):
     """A live engine's human sleeve: slots the owner fills, exits the engine runs.
 
@@ -511,6 +515,15 @@ class EngineHuman(BaseModel):
     # percent below/above the fill. None = the engine's ATR plan.
     stop_pct: Decimal | None = None
     target_pct: Decimal | None = None
+    # Hot-day target (SB-2193): on a hot read, a human position's target in
+    # force is at least this many percent above its entry. None = the default
+    # (DEFAULT_HOT_TARGET_PCT), 0 = off.
+    hot_target_pct: Decimal | None = None
+
+    def hot_target(self) -> Decimal:
+        """The hot-day target in percent above entry; 0 = off. A method, not a
+        property: the stored field is already in --json."""
+        return self.hot_target_pct if self.hot_target_pct is not None else DEFAULT_HOT_TARGET_PCT
 
     def percent_exits(self) -> tuple[Decimal, Decimal] | None:
         """(stop %, target %) when both are set — a method, not a property: both

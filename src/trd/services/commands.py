@@ -20,6 +20,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -57,6 +58,8 @@ class CommandKind:
     # the yes/no. Only ever queued to a live engine's home.
     HUMAN_BUY = "human_buy"
     HUMAN_SELL = "human_sell"
+    # The human sleeve's hot-day target (SB-2193): `value` is the percent, 0 = off.
+    HUMAN_HOT_TARGET = "human_hot_target"
 
 
 # A buy or sell typed in chat is a decision about the price seen when it was
@@ -84,6 +87,8 @@ class QueuedCommand(BaseModel):
     # info endpoint — its most rate-limited — for the same name in the same
     # minute, and an ETF add gave up after six tries on three of four engines.
     info: InstrumentInfo | None = None
+    # A setting's new value, as typed (SB-2193). Commands about a symbol leave it None.
+    value: str | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +119,7 @@ def enqueue(
     user_id: int,
     now: datetime | None = None,
     info: InstrumentInfo | None = None,
+    value: str | None = None,
 ) -> Path:
     """Write one intent for `home`'s engine to apply. Atomic: tmp then rename, so
     a scan reading the directory mid-write never sees a half-written file."""
@@ -126,6 +132,7 @@ def enqueue(
         user_id=user_id,
         queued_at=now or datetime.now(),
         info=info,
+        value=value,
     )
     path = directory / f"{update_id:020d}.json"
     tmp = path.with_suffix(".tmp")
@@ -200,6 +207,8 @@ class CommandQueueService:
                 return AppliedCommand(command, True, self.remove(command.symbol))
             if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
                 return AppliedCommand(command, True, self.human_order(command, now))
+            if command.kind == CommandKind.HUMAN_HOT_TARGET:
+                return AppliedCommand(command, True, self.hot_target(command, now))
             return AppliedCommand(command, False, f"unknown command {command.kind!r}")
         except RateLimitedError as exc:
             # Yahoo's "come back later" is not an answer about the symbol. Four
@@ -325,6 +334,23 @@ class CommandQueueService:
         if result.warning:
             lines.append(f"warning: {result.warning}")
         return "\n".join(lines)
+
+    def hot_target(self, command: QueuedCommand, now: datetime | None = None) -> str:
+        """/hot N from chat: the human sleeve's hot-day target, as
+        'trd engine human set --hot-target-pct N' sets it (SB-2193)."""
+        try:
+            pct = Decimal(command.value or "")
+        except ArithmeticError as exc:
+            raise TrdError(f"/hot takes a percent, e.g. /hot 5 — not {command.value!r}.") from exc
+        view = HumanService(self.conn, self.provider).set(now or datetime.now(), hot_target_pct=pct)
+        level = view.sleeve.hot_target() if view.sleeve is not None else pct
+        if level <= 0:
+            return "🧑 hot-day target OFF: human winners sell at their own target, hot day or not."
+        return (
+            f"🧑 hot-day target +{level.normalize():f}%: on a hot day a human winner runs "
+            "past its own target and sells at this many percent above its entry. "
+            "Open positions included, from the next scan."
+        )
 
     def _join_universe(self, symbol: str, info: InstrumentInfo | None) -> str:
         """A name bought from chat joins the live universe (SB-2105), so the

@@ -4593,6 +4593,12 @@ def human_renderables(view: HumanView) -> list[RenderableType]:
             if pct is not None
             else "engine plan (ATR)",
         ),
+        (
+            "hot day",
+            f"target at least +{sleeve.hot_target().normalize()}%"
+            if sleeve.hot_target() > 0
+            else "off",
+        ),
         ("loss stop", f"-{fmt_money(sleeve.max_loss)}" if sleeve.max_loss else "off"),
         ("status", "[red]halted[/red]" if sleeve.halted else "[green]buying[/green]"),
     ]

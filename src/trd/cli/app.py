@@ -5198,12 +5198,22 @@ def engine_human_set(
             help="Clear the percent exits: the next human buys use the engine's ATR plan.",
         ),
     ] = False,
+    hot_target_pct: Annotated[
+        str | None,
+        typer.Option(
+            "--hot-target-pct",
+            help="On a hot day a human position's target is at least this many percent "
+            "above its entry (default 5; 0 = off). Reaches positions already open.",
+        ),
+    ] = None,
     as_json: JsonOpt = False,
 ) -> None:
     """Create or change the human sleeve. Only what you pass changes.
 
     Percent exits (--stop-pct 3 --target-pct 3) reach the NEXT human buys; a
     position already open keeps the stop and target it was opened with.
+    --hot-target-pct (SB-2193) lets a winner run past that target on a hot day;
+    it is read at every scan, so it reaches open positions too.
     """
     _use_json(as_json)
     service = _human_service()
@@ -5218,6 +5228,7 @@ def engine_human_set(
             stop_pct=_decimal_opt(stop_pct, "--stop-pct"),
             target_pct=_decimal_opt(target_pct, "--target-pct"),
             atr_exits=atr_exits,
+            hot_target_pct=_decimal_opt(hot_target_pct, "--hot-target-pct"),
         )
     except TrdError as exc:
         _fail(exc)

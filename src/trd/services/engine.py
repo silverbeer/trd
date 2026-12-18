@@ -29,7 +29,14 @@ from pydantic import BaseModel, computed_field
 
 from trd.build import build_version
 from trd.data.market_calendar import REGULAR_CLOSE, session_close, session_close_minute
-from trd.engine import DEFAULT_EXIT_PARAMS, EXIT_REGISTRY, evaluate_exits, missing_rules, regime
+from trd.engine import (
+    DEFAULT_EXIT_PARAMS,
+    EXIT_REGISTRY,
+    ExitDecision,
+    evaluate_exits,
+    missing_rules,
+    regime,
+)
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.bars import (
     DAILY,
@@ -119,6 +126,11 @@ from trd.services.rotation import (
     rotation_settings,
 )
 from trd.timeframes import SESSION_OPEN_MINUTE
+
+# The profit target's rule key. A human winner's hot-day target (SB-2193) is the
+# same exit at a higher level, recorded under the same rule so every report and
+# scorecard already reads it as a target.
+HOT_TARGET_RULE = "target"
 
 DEFAULT_ENGINE_ACCOUNT = "engine-sim"
 # What a manual close records as its reason when none is given (SB-1741).
@@ -1284,6 +1296,7 @@ class EngineService:
         source = self.bars(config)
         let_run = self.let_run.ids()
         laggard_spy = self._laggard_spy(config, result.temperature, now)
+        hot_target = self._hot_target(account, result.temperature)
         for position, instrument in open_positions:
             stored = source.stored(instrument.id)
             quote = quotes.get(instrument.symbol)
@@ -1300,6 +1313,19 @@ class EngineService:
                     "bars_held": source.bars_since(stored, position.opened_at),
                 }
             )
+            skip: frozenset[str] = LET_RUN_SKIPS if position.id in let_run else frozenset()
+            # A human winner on a hot day runs past its stored target to the
+            # hot-day level (SB-2193): the stored target is skipped and asked
+            # again below at the higher of the two. Let-run already skips it.
+            hot_level = (
+                live.entry_price * (1 + hot_target / 100)
+                if hot_target > 0 and is_human(position.strategy) and position.id not in let_run
+                else None
+            )
+            if hot_level is not None and hot_level > live.target_price:
+                skip = skip | {HOT_TARGET_RULE}
+            else:
+                hot_level = None
             decision = evaluate_exits(
                 live,
                 bars,
@@ -1308,8 +1334,17 @@ class EngineService:
                 config.exit_params,
                 now,
                 config.timeframe,
-                skip=LET_RUN_SKIPS if position.id in let_run else frozenset(),
+                skip=skip,
             )
+            if decision is None and hot_level is not None and price >= hot_level:
+                decision = ExitDecision(
+                    rule=HOT_TARGET_RULE,
+                    reason=(
+                        f"hot-day target: {price:.2f} reached +{hot_target.normalize()}% "
+                        f"({hot_level:.2f}) — let run past the {live.target_price:.2f} target"
+                    ),
+                    level=hot_level,
+                )
             if (
                 decision is None
                 and laggard_spy is not None
@@ -1376,6 +1411,14 @@ class EngineService:
                     closed_ids.add(position.id)
             result.closed.append(fill)
         return closed_ids
+
+    def _hot_target(self, account: Account, temperature: MarketTemperature | None) -> Decimal:
+        """The human sleeve's hot-day target in percent when this pass reads HOT,
+        else 0 (SB-2193). No sleeve = 0: there are no human positions."""
+        if temperature is None or temperature.label != Temperature.HOT:
+            return Decimal(0)
+        sleeve = self.humans.get(account.id)
+        return sleeve.hot_target() if sleeve is not None else Decimal(0)
 
     @staticmethod
     def _laggard_spy(
