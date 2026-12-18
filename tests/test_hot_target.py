@@ -82,7 +82,7 @@ def test_backup_round_trips_the_hot_target(engine, human, conn, provider, tmp_pa
     _sleeve(engine, human, conn, provider, "AAA")
     human.set(MONDAY, hot_target_pct=D("8"))
     data = export_data(conn)
-    assert data["version"] == 18
+    assert data["version"] == 19
     from trd.db.connection import connect
 
     other = connect(tmp_path / "restored.duckdb")

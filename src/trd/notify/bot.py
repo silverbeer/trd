@@ -184,6 +184,7 @@ MENU = [
     ("report", "Per-strategy expectancy over closed trades"),
     ("engines", "Which engines this bot can drive"),
     ("live", "Live engine right now: ENGINE vs HUMAN, today's P&L"),
+    ("record", "Wins vs losses on the live engine: today and since start"),
     ("buy", "Buy a name into a live HUMAN slot (you approve in your broker app)"),
     ("sell", "Sell a live HUMAN-slot position (you approve in your broker app)"),
     ("hot", "Hot-day target for HUMAN winners, percent above entry (0 = off)"),
@@ -205,6 +206,7 @@ HELP = "\n".join(
         "",
         "Live engine (real money):",
         "/live                   right now: worth, today, 🤖 ENGINE and 🧑 HUMAN",
+        "/record                 wins vs losses: engine, human, by hand",
         "/buy SYM                buy SYM into a human slot",
         "/sell SYM               sell a human-slot position",
         "/hot N                  on a hot day, let human winners run to +N% (0 = off)",
@@ -269,6 +271,8 @@ def parse(text: str, engines: list[EngineTarget]) -> Command:
 
     if verb == "live":
         return Command(kind="live", engines=[])
+    if verb == "record":
+        return Command(kind="record", engines=[])
 
     if verb in ("buy", "sell"):
         # Real money: the slash is required, so a stray "buy" in chat is not an
@@ -693,6 +697,8 @@ class CommandBot:
             return Reply(self._report(command.engines))
         if command.kind == "live":
             return Reply(self._live())
+        if command.kind == "record":
+            return Reply(self._record())
         if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
             live = self._live_engine()
             if live is None:
@@ -827,6 +833,22 @@ class CommandBot:
         elif age > 1:
             message += f"\n(published {age} min ago by the last live scan)"
         return message
+
+    def _record(self) -> str:
+        """/record (SB-2197): the W/L block each live scan publishes in live.json."""
+        engine = self._live_engine()
+        if engine is None:
+            return "No live engine among this bot's engines."
+        raw = read_snapshot(engine.home, LIVE_SNAPSHOT)
+        if raw is None:
+            return f"[{engine.name}] no live snapshot yet — it is published by each live scan."
+        try:
+            return str(json.loads(raw)["record"])
+        except (ValueError, KeyError, TypeError):
+            return (
+                f"[{engine.name}] no record in the live snapshot yet — the next live "
+                "scan publishes it."
+            )
 
     def _published(self, engines: list[EngineTarget], name: str) -> str:
         blocks = []

@@ -142,6 +142,7 @@ from trd.notify.messages import (
     rejected_exit_message,
     review_message,
     sunday_prep_message,
+    win_loss_message,
 )
 from trd.notify.privacy import private_terms
 from trd.notify.telegram import LIVE_LABEL, TelegramNotifier
@@ -225,6 +226,7 @@ from trd.services.live_now import live_now
 from trd.services.live_report import live_report
 from trd.services.outcomes import OutcomeService
 from trd.services.plan import PlanStatus
+from trd.services.record import win_loss
 from trd.services.replay_match import ReplayMatchService, window_start
 from trd.services.review import (
     DEFAULT_REVIEW_WINDOW,
@@ -3348,7 +3350,16 @@ def engine_live_now(
         return
     message = live_now_message(snapshot, label)
     if as_json:
-        _emit_json({"message": message, "live": snapshot.model_dump(mode="json")})
+        # The bot's /record reads 'record' from the published live.json (SB-2197).
+        record = win_loss(service, now.date())
+        _emit_json(
+            {
+                "message": message,
+                "live": snapshot.model_dump(mode="json"),
+                "record": win_loss_message(record, label),
+                "win_loss": record.model_dump(mode="json"),
+            }
+        )
         return
     console.print(message, highlight=False, markup=False, soft_wrap=True)
 

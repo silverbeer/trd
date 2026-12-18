@@ -510,6 +510,12 @@ trd engine human hot SYM N | --clear  # ONE human position's hot-day target (SB-
                                       # --clear = back to the sleeve's. Telegram: /hot SYM N,
                                       # /hot SYM off. Shown on the human view's 'hot day'
                                       # row; carried per position in backup v18
+                                      # Backup v19 (SB-2197) carries each position's
+                                      # closed_quantity + booked_pnl; before it a restore
+                                      # read every closed trade as booked $0 (scorecards
+                                      # counted them as scratches, engine performance
+                                      # skipped them). Older backups and NULL rows derive
+                                      # (exit - entry) x quantity for a closed position
 trd engine human target SYM N         # ONE human position's take-profit -> entry x (1 + N/100),
                                       # ANY day (SB-2196; the hot-day target only reads on HOT).
                                       # Rewrites engine_position.target_price; the stop never
@@ -1049,6 +1055,13 @@ trd engine live-report [--date ISO] [--notify] [--json]
                                       # connection, no network. Refused on paper. --notify =
                                       # PRIVATE alert chat only (refused without one), nothing
                                       # sent on a date with no bar. --json {message, sent, report}
+                                      # WINS VS LOSSES (SB-2197, services/record.py): a block
+                                      # at the end — every closed trade, today | since the
+                                      # first close, split 🤖 engine (rule exits) / 🧑 human /
+                                      # ✋ by hand (engine trades closed with 'engine close'),
+                                      # W/L/scratch, win %, net $, streak. Win = booked P&L
+                                      # above $0 (dollars, not R). Telegram: /record reads the
+                                      # same block from live.json ('record' in live-now --json)
 trd engine live-now [--quotes/--no-quotes] [--json]
                                       # the LIVE engine right now (SB-2105), split 🤖 ENGINE /
                                       # 🧑 HUMAN: worth, today $/%, cash, each sleeve's positions,
@@ -1116,6 +1129,7 @@ trd bot serve [--passes N]            # Telegram command bot: /add SYM [engines]
                                       # /hot N (SB-2193): the human hot-day target, queued
                                       # to the live home, applied as 'human set
                                       # --hot-target-pct N' (0 = off)
+                                      # /record (SB-2197): wins vs losses from live.json
                                       # /target SYM N, /run SYM [off] (SB-2196): applied as
                                       # 'human target' / 'human run'
 trd bot check                         # validate the bot's config without taking the poll slot

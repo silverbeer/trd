@@ -103,6 +103,14 @@ def _row_to_signal(row: tuple) -> EngineSignal:
 
 
 def _row_to_position(row: tuple) -> EnginePosition:
+    closed_quantity, booked_pnl = row[19], row[20]
+    if closed_quantity is None and row[14] == "closed" and row[16] is not None:
+        # A closed row with no booked columns came from a restore of a backup
+        # that did not carry them (before v19, SB-2197). It closed in one go
+        # as far as anything can tell: (exit - entry) x quantity is its P&L,
+        # and the averaged exit price makes that exact for a trimmed one too.
+        closed_quantity = row[7]
+        booked_pnl = (row[16] - row[6]) * row[7]
     return EnginePosition(
         id=row[0],
         account_id=row[1],
@@ -125,8 +133,8 @@ def _row_to_position(row: tuple) -> EnginePosition:
         exit_rule=row[18],
         # Nullable in the schema: DuckDB rejects ADD COLUMN with a constraint, so a
         # row written before migration 016 reads NULL and means 'nothing sold yet'.
-        closed_quantity=row[19] if row[19] is not None else Decimal(0),
-        booked_pnl=row[20] if row[20] is not None else Decimal(0),
+        closed_quantity=closed_quantity if closed_quantity is not None else Decimal(0),
+        booked_pnl=booked_pnl if booked_pnl is not None else Decimal(0),
     )
 
 

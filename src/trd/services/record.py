@@ -1,0 +1,134 @@
+"""Wins vs losses on a live engine (SB-2197): every closed trade, counted.
+
+A win is a trade that closed above $0, a loss one below, exactly $0 a scratch —
+dollars, not R, because a human pick on percent exits and an engine trade on
+the ATR plan risk different amounts, and the question is what reached the
+account. Three buckets, because they answer to different people:
+
+- engine: the rules' own exits — what the strategies are judged on;
+- human: the owner's picks in human slots, whatever closed them;
+- by hand: engine trades the owner closed ('trd engine close'), left out of the
+  strategy scorecards and counted here so nothing disappears.
+
+Read-only and no network: closed positions only.
+"""
+
+from datetime import date, datetime
+from decimal import Decimal
+
+from pydantic import BaseModel, computed_field
+
+from trd.engine.exits import is_manual_exit
+from trd.models import EnginePosition, is_human
+from trd.services.engine import EngineService
+
+ENGINE = "engine"
+HUMAN = "human"
+BY_HAND = "by_hand"
+BUCKETS = (ENGINE, HUMAN, BY_HAND)
+
+
+class Tally(BaseModel):
+    """Closed trades in one bucket over one span."""
+
+    wins: int = 0
+    losses: int = 0
+    scratches: int = 0
+    won: Decimal = Decimal(0)
+    lost: Decimal = Decimal(0)
+    # The run the newest trades are on: "W3" = the last three closed above $0.
+    # Scratches neither extend nor break it. None = no decided trade yet.
+    streak: str | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def trades(self) -> int:
+        return self.wins + self.losses + self.scratches
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def win_rate(self) -> Decimal | None:
+        decided = self.wins + self.losses
+        return (Decimal(self.wins) / decided * 100).quantize(Decimal("1")) if decided else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def net(self) -> Decimal:
+        return self.won + self.lost
+
+    def add(self, pnl: Decimal) -> None:
+        if pnl > 0:
+            self.wins += 1
+            self.won += pnl
+        elif pnl < 0:
+            self.losses += 1
+            self.lost += pnl
+        else:
+            self.scratches += 1
+
+
+class BucketRecord(BaseModel):
+    today: Tally
+    all: Tally
+
+
+class WinLoss(BaseModel):
+    on: date
+    # The first close on record: "since start" means since this.
+    since: date | None = None
+    buckets: dict[str, BucketRecord]
+    total: BucketRecord
+
+
+def bucket_of(position: EnginePosition) -> str:
+    if is_human(position.strategy):
+        return HUMAN
+    if is_manual_exit(position.exit_rule):
+        return BY_HAND
+    return ENGINE
+
+
+def win_loss(service: EngineService, on: date) -> WinLoss:
+    """Every closed trade on this engine, through `on`, oldest first."""
+    account = service.account()
+    closed = sorted(
+        (
+            p
+            for p, _ in service.positions.list_closed(account.id)
+            if p.closed_at is not None and p.realized_pnl is not None and p.closed_at.date() <= on
+        ),
+        key=lambda p: p.closed_at or datetime.min,
+    )
+    buckets = {b: BucketRecord(today=Tally(), all=Tally()) for b in BUCKETS}
+    total = BucketRecord(today=Tally(), all=Tally())
+    outcomes: dict[str, list[Decimal]] = {b: [] for b in (*BUCKETS, "total")}
+    for position in closed:
+        pnl = position.realized_pnl or Decimal(0)
+        name = bucket_of(position)
+        for record, key in ((buckets[name], name), (total, "total")):
+            record.all.add(pnl)
+            if position.closed_at is not None and position.closed_at.date() == on:
+                record.today.add(pnl)
+            outcomes[key].append(pnl)
+    for name, record in (*buckets.items(), ("total", total)):
+        record.all.streak = _streak(outcomes[name])
+    first = closed[0].closed_at if closed else None
+    return WinLoss(
+        on=on,
+        since=first.date() if first is not None else None,
+        buckets=buckets,
+        total=total,
+    )
+
+
+def _streak(pnls: list[Decimal]) -> str | None:
+    decided = [p for p in pnls if p != 0]
+    if not decided:
+        return None
+    winning = decided[-1] > 0
+    run = 0
+    for pnl in reversed(decided):
+        if (pnl > 0) != winning:
+            break
+        run += 1
+    return f"{'W' if winning else 'L'}{run}"

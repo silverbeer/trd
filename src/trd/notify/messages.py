@@ -60,6 +60,7 @@ from trd.services.human_brief import HumanBrief
 from trd.services.ira_compare import AccountResult, CompareReport, WindowResult
 from trd.services.live_now import LiveNow, NowPosition, Sleeve
 from trd.services.live_report import LivePosition, LiveReport
+from trd.services.record import BY_HAND, ENGINE, HUMAN, Tally, WinLoss
 from trd.services.review import EnginePack, ReviewResult
 from trd.services.sunday_prep import FuturesQuote, KeyLevel, SectorMove, SundayPrepBriefing
 
@@ -1236,12 +1237,56 @@ def live_report_message(report: LiveReport, label: str | None = None) -> str:
     lines += ["", "📝 <b>Today</b>"]
     lines += activity or ["No fills, no exits."]
 
+    if report.record is not None:
+        lines += ["", *win_loss_lines(report.record)]
+
     lines += [
         "",
         "<i>R: each trade risks 1R (entry to stop). +1R = made what it risked, "
         "-1R = stop hit. ↑ = stop has moved up to lock in gains.</i>",
     ]
     return "\n".join(lines)
+
+
+_RECORD_ROWS = ((ENGINE, "🤖 Engine"), (HUMAN, "🧑 Human"), (BY_HAND, "✋ By hand"))
+
+
+def _tally(t: Tally) -> str:
+    if not t.trades:
+        return "—"
+    text = f"{t.wins}W {t.losses}L"
+    if t.scratches:
+        text += f" {t.scratches}S"
+    return text
+
+
+def win_loss_lines(record: WinLoss) -> list[str]:
+    """The W/L block (SB-2197): each bucket today and since the first close."""
+    since = f"{record.since:%b %-d}" if record.since else "start"
+    lines = [f"🏁 <b>Wins vs losses</b> · today | since {since}"]
+    rows = [*_RECORD_ROWS, ("total", "Σ All")]
+    for key, name in rows:
+        bucket = record.total if key == "total" else record.buckets[key]
+        if not bucket.all.trades:
+            continue
+        rate = f" ({bucket.all.win_rate}%)" if bucket.all.win_rate is not None else ""
+        streak = f" · {bucket.all.streak}" if bucket.all.streak else ""
+        lines.append(
+            f"{name}: {_tally(bucket.today)} | {_tally(bucket.all)}{rate} · "
+            f"{_lusd(bucket.all.net)}{streak}"
+        )
+    if len(lines) == 1:
+        lines.append("No closed trades yet.")
+    lines.append(
+        "<i>Win = closed above $0, loss = below, S = scratch at $0. Streak = the run "
+        "the newest trades are on. By hand = engine trades you closed yourself.</i>"
+    )
+    return lines
+
+
+def win_loss_message(record: WinLoss, label: str | None = None) -> str:
+    """/record (SB-2197): the W/L block on its own."""
+    return "\n".join([f"{_live_head(label)} {record.on:%a %b %-d}", "", *win_loss_lines(record)])
 
 
 def strip_html(text: str) -> str:
