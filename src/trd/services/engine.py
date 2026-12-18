@@ -133,6 +133,18 @@ from trd.timeframes import SESSION_OPEN_MINUTE
 # scorecard already reads it as a target.
 HOT_TARGET_RULE = "target"
 
+
+def pct_text(value: Decimal) -> str:
+    """A percent as typed: 10 not 1E+1, 2.5 not 2.500 (SB-2196)."""
+    return f"{value.normalize():f}"
+
+
+def human_target_reason(entry: Decimal, target: Decimal) -> str:
+    """Why a human position sold at its own target: the percent over its entry."""
+    pct = ((target / entry - 1) * 100).quantize(Decimal("0.1"))
+    return f"hit the +{pct_text(pct)}% target at {target:.2f} (entry {entry:.2f}) — took the win"
+
+
 DEFAULT_ENGINE_ACCOUNT = "engine-sim"
 # What a manual close records as its reason when none is given (SB-1741).
 DEFAULT_MANUAL_REASON = "closed by hand (trd engine close)"
@@ -1344,11 +1356,22 @@ class EngineService:
                 config.timeframe,
                 skip=skip,
             )
+            if (
+                decision is not None
+                and decision.rule == HOT_TARGET_RULE
+                and is_human(position.strategy)
+                and live.entry_price > 0
+            ):
+                # A human target is a percent of the fill, not the engine's
+                # target_r: "hit the 2R target" misdescribed it (SB-2196).
+                decision = decision.model_copy(
+                    update={"reason": human_target_reason(live.entry_price, live.target_price)}
+                )
             if decision is None and hot_level is not None and price >= hot_level:
                 decision = ExitDecision(
                     rule=HOT_TARGET_RULE,
                     reason=(
-                        f"hot-day target: {price:.2f} reached +{(pct or Decimal(0)).normalize()}% "
+                        f"hot-day target: {price:.2f} reached +{pct_text(pct or Decimal(0))}% "
                         f"({hot_level:.2f}) — let run past the {live.target_price:.2f} target"
                     ),
                     level=hot_level,

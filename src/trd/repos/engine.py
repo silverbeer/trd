@@ -576,6 +576,14 @@ class EnginePositionRepo:
             [trail_high, bars_held, last_bar_date, position_id],
         )
 
+    def set_target(self, position_id: int, target_price: Decimal) -> None:
+        """Move an open position's take-profit (SB-2196, human slots only). The
+        initial stop is never moved: closed-trade R is measured from it."""
+        self.conn.execute(
+            "UPDATE engine_position SET target_price = ? WHERE id = ?",
+            [target_price, position_id],
+        )
+
     def close(
         self,
         position_id: int,

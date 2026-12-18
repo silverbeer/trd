@@ -154,6 +154,7 @@ def waiting_exits(rows: list[tuple[OrderIntent, Instrument]]) -> list[WaitingExi
             lapses_at=intent.lapses_at,
             ref_price=intent.ref_price,
             reason=intent.reason,
+            human=is_human(intent.strategy),
         )
         for intent, instrument in rows
         if intent.side == Side.SELL

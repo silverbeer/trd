@@ -510,8 +510,18 @@ trd engine human hot SYM N | --clear  # ONE human position's hot-day target (SB-
                                       # --clear = back to the sleeve's. Telegram: /hot SYM N,
                                       # /hot SYM off. Shown on the human view's 'hot day'
                                       # row; carried per position in backup v18
+trd engine human target SYM N         # ONE human position's take-profit -> entry x (1 + N/100),
+                                      # ANY day (SB-2196; the hot-day target only reads on HOT).
+                                      # Rewrites engine_position.target_price; the stop never
+                                      # moves. A let-run position keeps it but skips targets.
+                                      # Telegram: /target SYM N. A human target sell's reason
+                                      # names its percent ("hit the +3% target"), not target_r
 trd engine human buy SYM [--note T] [--limit P] [--notify]   # you pick the ENTRY, the engine runs the EXIT
 trd engine human run SYM [--off]      # let it run: skip target + time exit (stop/trail/indicator stay)
+                                      # Telegram: /run SYM, /run SYM off (SB-2196). Declining a
+                                      # target sell in the broker app only cancels THAT intent:
+                                      # the next scan asks again unless let-run is on. The exit
+                                      # nudge for a human sell says so
 trd engine human resume               # lift the human loss-stop halt
                                       # A human slot is an engine_position with strategy 'human',
                                       # from a buy intent sized human capital / slots with
@@ -1106,6 +1116,8 @@ trd bot serve [--passes N]            # Telegram command bot: /add SYM [engines]
                                       # /hot N (SB-2193): the human hot-day target, queued
                                       # to the live home, applied as 'human set
                                       # --hot-target-pct N' (0 = off)
+                                      # /target SYM N, /run SYM [off] (SB-2196): applied as
+                                      # 'human target' / 'human run'
 trd bot check                         # validate the bot's config without taking the poll slot
 trd engine reconcile broker.json [--account NAME] [--compare-cash]
                                       # diff a broker snapshot against what trd believes it holds:

@@ -437,6 +437,9 @@ class WaitingExit(BaseModel):
     reason: str
     # When it lapses unplaced: the session close, or an after-hours order's own end.
     lapses_at: datetime | None = None
+    # A human slot's exit (SB-2196): the owner's phone actions differ from an
+    # engine exit's (approve, or decline and let it run).
+    human: bool = False
 
 
 class HaltCause(StrEnum):
