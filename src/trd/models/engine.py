@@ -300,6 +300,9 @@ def intent_expires_at(created_at: datetime) -> datetime:
 # whole shares only.
 ORDER_LIMIT = "limit"
 EXTENDED_HOURS = "extended_hours"
+# The broker's 24 Hour Market (overnight session, SB-2195): limit orders for whole
+# shares only, as after hours.
+ALL_DAY_HOURS = "all_day_hours"
 
 # How far a default after-hours limit sits from the quote it was priced off: a
 # buy at most this much above it, a sell at least this much below. Thin

@@ -26,6 +26,7 @@ from trd.models.core import (
 )
 from trd.models.engine import (
     AFTER_HOURS_LIMIT_BAND_PCT,
+    ALL_DAY_HOURS,
     EXPIRABLE_INTENT_STATUSES,
     EXTENDED_HOURS,
     HUMAN_MAX_LOSS_FRACTION,
@@ -90,6 +91,7 @@ from trd.models.reconcile import (
 
 __all__ = [
     "AFTER_HOURS_LIMIT_BAND_PCT",
+    "ALL_DAY_HOURS",
     "EXPIRABLE_INTENT_STATUSES",
     "EXTENDED_HOURS",
     "HUMAN_MAX_LOSS_FRACTION",

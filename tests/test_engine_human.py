@@ -253,14 +253,20 @@ def test_a_limit_buy_reserves_its_limit_and_a_lapsed_one_frees_its_slot(
 ):
     """Review findings (SB-1964): the cash held is what the limit can spend, and
     an after-hours buy that lapsed at 20:00 with no scan to sweep it does not
-    hold the name against a buy queued for the open."""
+    hold the name against the next one (overnight now, SB-2195)."""
     _sleeve(engine, human, conn, provider, "AAA")
     first = human.buy("AAA", MONDAY.replace(hour=17)).intent.intent
     assert first.limit_price is not None
     assert first.notional == first.quantity * first.limit_price
 
     again = human.buy("AAA", MONDAY.replace(hour=20, minute=30))
-    assert again.window == "queued"
+    assert again.window == "overnight"
+    assert again.intent.intent.market_hours == "all_day_hours"
+    # The runner hands it over as is: a whole-share 24 Hour Market limit order.
+    spec = OutboxService(conn).pending(MONDAY.replace(hour=20, minute=35)).orders[0]
+    assert (spec.type, spec.market_hours) == ("limit", "all_day_hours")
+    assert spec.limit_price is not None and "." not in spec.quantity.rstrip("0").rstrip(".")
+    assert spec.expires_at == MONDAY.replace(hour=4) + timedelta(days=1)
     swept = OrderIntentRepo(conn).get(first.id)
     assert swept is not None and swept.status == IntentStatus.EXPIRED
 

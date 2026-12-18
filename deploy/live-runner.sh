@@ -112,7 +112,24 @@ LOCK="$RH_STATE_DIR/live-runner.lock"
 # After hours a pass with nothing to place and nothing at the broker is idle
 # (two local reads); an order queued for the open is not in the outbox until
 # 09:30. RH_FORCE=1 skips the window — for testing against a throwaway home only.
-[[ "${RH_FORCE:-0}" == 1 ]] || rh_window 0930 2015 || exit 0
+#
+# Overnight (SB-2195): the broker's 24 Hour Market trades 20:00 to 04:00 ET, and a
+# human buy or manual close written then goes out as a whole-share all_day_hours
+# limit order. Outside the day window the runner runs only in those hours, and
+# only while such an order is open — any other night stays silent. One local
+# read-only query decides it; nothing at the broker is asked.
+rh_overnight_open() {
+    local hm
+    hm=$(TZ=America/New_York date +%H%M)
+    (( 10#$hm >= 2000 || 10#$hm < 415 )) || return 1
+    TRD_HOME="$TRD_LIVE_HOME" "$TRD" engine intents --json 2>/dev/null | "$RH_PY" -c '
+import json, sys
+rows = [r["intent"] for r in json.load(sys.stdin)]
+live = ("pending", "submitted", "awaiting_approval")
+night = [r for r in rows if r["status"] in live and r.get("market_hours") == "all_day_hours"]
+sys.exit(0 if night else 1)'
+}
+[[ "${RH_FORCE:-0}" == 1 ]] || rh_window 0930 2015 || rh_overnight_open || exit 0
 
 # A pass can run long (pod writes wait on the scan's lock), so age alone cannot
 # say a lock is abandoned: it is stale when its pid is gone, or past

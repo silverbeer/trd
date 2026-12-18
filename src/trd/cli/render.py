@@ -12,6 +12,7 @@ from trd.engine import EXIT_RULES
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.settlement import CashLedger
 from trd.models import (
+    ALL_DAY_HOURS,
     BoardRow,
     EarningsEvent,
     EngineGuard,
@@ -4668,7 +4669,8 @@ def human_renderables(view: HumanView) -> list[RenderableType]:
 def order_shape(intent: OrderIntent) -> str:
     """What kind of order an intent is, for the line that states it (SB-1964)."""
     if intent.limit_price is not None:
-        return f"an after-hours LIMIT order at {fmt_money(intent.limit_price)}, whole shares"
+        session = "overnight" if intent.market_hours == ALL_DAY_HOURS else "after-hours"
+        return f"an {session} LIMIT order at {fmt_money(intent.limit_price)}, whole shares"
     return "the order is market"
 
 
@@ -4678,7 +4680,7 @@ def order_timing_line(intent: OrderIntent) -> str:
         return (
             "Nothing is traded yet. The live runner places it on its next pass; then "
             "[bold]approve it in your broker app[/bold]. Unfilled by "
-            f"{intent.lapses_at:%H:%M} ET it lapses. After hours the book is thin and "
+            f"{intent.lapses_at:%H:%M} ET it lapses. Outside the session the book is thin and "
             "nothing watches the stop until the 09:30 scan."
         )
     if intent.not_before is not None:

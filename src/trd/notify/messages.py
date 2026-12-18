@@ -40,6 +40,7 @@ from trd.engine import (
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.bars import DAILY
 from trd.models import (
+    ALL_DAY_HOURS,
     FillIngestResult,
     IntentStatus,
     OrderIntent,
@@ -299,7 +300,8 @@ def _order_terms(intent: OrderIntent, symbol: str) -> str:
     if intent.limit_price is not None:
         return (
             f"{intent.side.value.upper()} {symbol} {_shares(intent.quantity)} sh "
-            f"LIMIT {_money(intent.limit_price)} after hours"
+            f"LIMIT {_money(intent.limit_price)} "
+            f"{'overnight' if intent.market_hours == ALL_DAY_HOURS else 'after hours'}"
         )
     return (
         f"{intent.side.value.upper()} {symbol} {_shares(intent.quantity)} sh "
