@@ -9,7 +9,10 @@ dependencies = [
     "typer>=0.15",
     "rich>=13.9",
     "pydantic>=2.10",
-    "duckdb>=1.2",
+    # Exact, not a floor (SB-1773): `uv tool install` and the live runner's venv do not
+    # read uv.lock, and mixed 1.5/2.0 writers corrupted a live home. Move it only by
+    # the procedure in deploy/README.md, "DuckDB version": every writer at once.
+    "duckdb==1.5.3",
     "yfinance>=0.2.54",
     "lxml>=6.1.1",
 ]

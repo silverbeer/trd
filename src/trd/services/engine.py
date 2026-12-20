@@ -23,12 +23,14 @@ from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
+from pathlib import Path
 
 import duckdb
 from pydantic import BaseModel, computed_field
 
 from trd.build import build_version
 from trd.data.market_calendar import REGULAR_CLOSE, session_close, session_close_minute
+from trd.db.connection import duckdb_written_by
 from trd.engine import (
     DEFAULT_EXIT_PARAMS,
     EXIT_REGISTRY,
@@ -2719,6 +2721,8 @@ class EngineService:
         )
         return EngineStatus(
             build=build_version(),
+            duckdb_version=duckdb.__version__,
+            duckdb_written_by=duckdb_written_by(Path(db_path)) if db_path else None,
             db_path=db_path,
             account=account.name,
             watchlist=config.watchlist,

@@ -786,6 +786,10 @@ class EngineStatus(BaseModel):
     """
 
     build: str
+    # The DuckDB this process runs, and the build stamped on the home as its
+    # writer (None = no stamp yet). Different = this install may not write it.
+    duckdb_version: str = ""
+    duckdb_written_by: str | None = None
     db_path: str
     account: str
     watchlist: str

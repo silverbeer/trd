@@ -127,7 +127,8 @@ kubectl rollout restart deployment/trd-engine-bot -n trd
 deploy/live-runner.sh install
 ```
 
-✅ `installed <sha>` — the same sha as step 1. **Re-run this after every k3s
+✅ `installed <sha>` — the same sha as step 1 — and `duckdb <version>`, the version pinned
+in `pyproject.toml`. **Re-run this after every k3s
 deploy**; the runner never updates itself.
 
 ### 3. Create the live home — a copy of swing20
@@ -448,6 +449,13 @@ fixing the books: trd has no command that books a sale it did not ask for.
 | runner secrets | `~/.config/trd/live.env`, chmod 600 — never commit, never `cat` |
 | runner permissions | `deploy/live-runner-settings.json` |
 | k3s objects | `trd-live-scan`, `trd-live-queue` in namespace `trd` |
+
+### DuckDB version
+
+Every writer of the live home runs one DuckDB build. The home names it in
+`.duckdb-version`, and a trd with another build is refused when it tries to write. Fix it
+by reinstalling that trd, never by deleting the file. To upgrade DuckDB, move every writer
+together after a backup: [deploy/README.md](../deploy/README.md), "DuckDB version".
 
 ### Useful commands
 
