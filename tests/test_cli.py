@@ -490,7 +490,8 @@ def test_intraday_only_sync_refreshes_just_the_engine_bars(
     so every completed bar since the morning sync exists only if something wrote
     it. This is the cheap write — engine universe only, no quotes, no daily bars.
     """
-    from datetime import datetime, time
+    from datetime import datetime, time, tzinfo
+    from typing import Self
 
     from tests.test_engine import make_intraday_bars
 
@@ -512,8 +513,8 @@ def test_intraday_only_sync_refreshes_just_the_engine_bars(
 
     class _Clock(datetime):
         @classmethod
-        def now(cls, tz: object = None) -> datetime:
-            return datetime.combine(bars[-1].ts.date(), time(16, 0))
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.combine(bars[-1].ts.date(), time(16, 0))
 
     monkeypatch.setattr(sync_module, "datetime", _Clock)
 

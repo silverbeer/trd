@@ -664,3 +664,33 @@ def test_the_render_prints_the_cache_split_not_a_total(monkeypatch: pytest.Monke
     assert "4 request(s)" in text
     # 1k at $5 + 40k at $0.50 + 9k at $6.25 + 3k at $25 = 0.005 + 0.02 + 0.05625 + 0.075
     assert "$0.1562" in text
+
+
+def test_claude_code_transcript_carries_both_kinds_of_retry() -> None:
+    """pydantic-ai 2.4x+ never builds a RetryPromptPart: a rejected answer is a
+    RetryFeedbackPart and a failed tool call a ToolReturnPart with outcome
+    'retried'. Dropping either would leave the model guessing why it is asked
+    again."""
+    from pydantic_ai.messages import ModelRequest, RetryFeedbackPart, RetryInfo, ToolReturnPart
+
+    from trd.agents.claude_code import render_transcript
+
+    text = render_transcript(
+        [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="trades_closed",
+                        content="unknown engine 'x'",
+                        tool_call_id="c1",
+                        outcome="retried",
+                    ),
+                    RetryFeedbackPart(
+                        content="summary must not be empty", retry=RetryInfo(cause="model_retry")
+                    ),
+                ]
+            )
+        ]
+    )
+    assert "[result of trades_closed #c1]" in text and "unknown engine 'x'" in text
+    assert "[error]" in text and "summary must not be empty" in text

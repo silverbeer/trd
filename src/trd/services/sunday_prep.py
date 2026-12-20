@@ -217,8 +217,8 @@ class SundayPrepService:
                 if base:
                     pct = _dec((closes[-1] - base) / base * 100)
             moves.append(SectorMove(symbol=symbol, name=name, week_pct=pct))
-        ranked = [mv for mv in moves if mv.week_pct is not None]
-        ranked.sort(key=lambda mv: mv.week_pct, reverse=True)  # type: ignore[arg-type, return-value]
+        scored = [(mv.week_pct, mv) for mv in moves if mv.week_pct is not None]
+        ranked = [mv for _, mv in sorted(scored, key=lambda pair: pair[0], reverse=True)]
         leaders = ranked[:3]
         laggards = list(reversed(ranked[-3:])) if len(ranked) >= 3 else []
         return leaders, laggards

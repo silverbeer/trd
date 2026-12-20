@@ -710,12 +710,15 @@ def test_replay_match_drops_a_manual_close_with_its_replay_twin(monkeypatch):
     monkeypatch.setattr(replay_match, "BarSource", _Source)
     monkeypatch.setattr(replay_match, "BacktestService", _Backtest)
     service = replay_match.ReplayMatchService.__new__(replay_match.ReplayMatchService)
-    service.conn = None  # type: ignore[assignment]
-    service.prices = None  # type: ignore[assignment]
-    service.configs = SimpleNamespace(  # type: ignore[assignment]
-        get=lambda: SimpleNamespace(timeframe="5m", exit_params=DAY, account_id=1)
+    # A bare service: the stubs are not the declared repo types.
+    vars(service).update(
+        conn=None,
+        prices=None,
+        configs=SimpleNamespace(
+            get=lambda: SimpleNamespace(timeframe="5m", exit_params=DAY, account_id=1)
+        ),
+        positions=SimpleNamespace(list_closed=lambda account_id: closed),
     )
-    service.positions = SimpleNamespace(list_closed=lambda account_id: closed)  # type: ignore[assignment]
 
     result = service.run(start=date(2026, 8, 1))
 

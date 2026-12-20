@@ -47,7 +47,7 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
-    RetryPromptPart,
+    RetryFeedbackPart,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -129,7 +129,9 @@ def render_transcript(messages: list[ModelMessage]) -> str:
                         f"[result of {part.tool_name} #{part.tool_call_id}]\n"
                         f"{part.model_response_str()}"
                     )
-                elif isinstance(part, RetryPromptPart):
+                elif isinstance(part, RetryFeedbackPart):
+                    # An answer the application rejected. A tool call that failed
+                    # comes back as a ToolReturnPart with outcome 'retried' instead.
                     out.append(f"[error]\n{part.model_response()}")
         elif isinstance(message, ModelResponse):
             for part in message.parts:

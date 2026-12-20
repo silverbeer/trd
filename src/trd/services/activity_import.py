@@ -559,7 +559,7 @@ def parse_positions(
         except ValueError as exc:
             raise TrdError(f"Positions line {line_no}: {exc}") from exc
 
-    accounts = sorted({n or a for n, a, _ in parsed if (n or a)})
+    accounts = sorted({name for n, a, _ in parsed if (name := n or a)})
     if account is not None:
         wanted = account.strip().lower()
         parsed = [
