@@ -259,7 +259,7 @@ BUILD_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 
 if [[ "$SKIP_BUILD" == false ]]; then
     echo -e "${YELLOW}📦 Building image${NC} (${BUILD_SHA:-no git sha})..."
-    docker build --build-arg "TRD_GIT_SHA=${BUILD_SHA}" -t "$IMAGE_FULL" .
+    docker build --pull --build-arg "TRD_GIT_SHA=${BUILD_SHA}" -t "$IMAGE_FULL" .
     echo -e "${GREEN}✅ Built${NC}"
     echo ""
 

@@ -4,7 +4,9 @@
 # `trd engine report`, `trd portfolio`, `trd sync` via `kubectl exec`, which is
 # how you inspect a run without a shell on the node.
 
-FROM python:3.13-slim
+# The minor version only: deploy-k3s.sh builds with --pull, so each build takes
+# the newest 3.14 patch. Keep it on the minor in .python-version (SB-2276).
+FROM python:3.14-slim
 
 # tzdata: the market-hours guard asks for America/New_York explicitly, so the
 # node's own timezone never matters. Debian slim does not ship zoneinfo.

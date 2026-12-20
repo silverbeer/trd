@@ -65,7 +65,10 @@ if [[ "${1:-}" == install ]]; then
     TMP=$(mktemp -d)
     git -C "$REPO" archive "$REF" | tar -x -C "$TMP"
     mkdir -p "$RUNNER_HOME/bin"
-    uv venv -q --allow-existing --python 3.14 "$RUNNER_HOME/venv"
+    # --clear: an existing venv keeps the Python it was made with, so without it a
+    # new 3.14 patch never reaches the runner (SB-2276). Run install between passes.
+    uv python install -q 3.14
+    uv venv -q --clear --python 3.14 "$RUNNER_HOME/venv"
     TRD_GIT_SHA="$SHA" uv pip install -q --python "$RUNNER_HOME/venv/bin/python" --reinstall-package trd "$TMP"
     for f in live-runner.sh broker-lib.sh broker_stream.py broker-auth-probe.sh live-runner-settings.json \
         alloc-report.sh trd-pod.sh; do
@@ -75,7 +78,7 @@ if [[ "${1:-}" == install ]]; then
     echo "$SHA" > "$RUNNER_HOME/VERSION"
     rm -rf "$TMP"
     echo "installed $SHA → $RUNNER_HOME ($("$RUNNER_HOME/venv/bin/trd" version | head -1))"
-    echo "duckdb $("$RUNNER_HOME/venv/bin/python" -c 'import duckdb; print(duckdb.__version__)')"
+    "$RUNNER_HOME/venv/bin/python" -c 'import platform, duckdb; print("python", platform.python_version(), "· duckdb", duckdb.__version__)'
     # The IRA report (alloc-report.sh) opens its home READ-ONLY, and a read-only
     # open refuses a database behind this build (SB-1453). Nothing unattended
     # writes that home, so a new migration would sit pending and the 16:25 report

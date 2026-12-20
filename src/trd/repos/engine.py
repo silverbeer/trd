@@ -1,3 +1,4 @@
+import builtins
 import json
 import uuid
 from datetime import date, datetime
@@ -1087,7 +1088,9 @@ class LetRunRepo:
     def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
         self.conn = conn
 
-    def ids(self) -> set[int]:
+    # builtins.set: on 3.14 an annotation resolves in the class body, where `set`
+    # is the method below.
+    def ids(self) -> builtins.set[int]:
         rows = self.conn.execute("SELECT position_id FROM engine_position_let_run").fetchall()
         return {int(r[0]) for r in rows}
 

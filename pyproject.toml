@@ -4,7 +4,7 @@ version = "0.1.0"
 license = { file = "LICENSE" }
 description = "Local-first investment tracker: portfolio, watchlists, indicators, simulation"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     "typer>=0.15",
     "rich>=13.9",
@@ -52,6 +52,10 @@ packages = ["src/trd"]
 
 [tool.ruff]
 line-length = 100
+# Not py314: scripts/ and deploy/ run on whatever python3 the machine has (CI's
+# privacy job runs before uv sync, the git hooks, the runner's fallback), and
+# ruff would rewrite `except (A, B):` into 3.14-only syntax (SB-2276).
+target-version = "py313"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
