@@ -199,11 +199,8 @@ class DcaDetailService:
                     actual_weight=None,  # filled below once total is known
                 )
             )
-        total_value = (
-            sum((s.value for s in stats), Decimal(0))
-            if all(s.value is not None for s in stats)
-            else None
-        )
+        values = [s.value for s in stats if s.value is not None]
+        total_value = sum(values, Decimal(0)) if len(values) == len(stats) else None
         if total_value:
             for stat in stats:
                 assert stat.value is not None

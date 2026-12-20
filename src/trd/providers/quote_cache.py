@@ -24,7 +24,7 @@ import fcntl
 import json
 import os
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,7 +127,7 @@ class SharedQuoteCache:
         return quotes, stats
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[bool]:
+    def _locked(self) -> Generator[bool]:
         """Yields True holding the lock, False if it was not granted in time.
 
         fcntl record locks — the same kind DuckDB takes on these mounts, which

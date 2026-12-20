@@ -289,7 +289,7 @@ class RSI(Indicator):
     key = "rsi"
     category = Category.MOMENTUM
     default_params = {"period": 14}
-    components = ["value"]              # what compute() returns
+    components = ["value"]  # what compute() returns
 
     def compute(self, bars: DataFrame, period: int) -> DataFrame: ...
     def interpret(self, latest: dict) -> str:
