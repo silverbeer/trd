@@ -151,6 +151,24 @@ class MissingHomeError(TrdError):
         )
 
 
+class DuckDBVersionError(TrdError):
+    """A read-write open of a home last written by another DuckDB build (SB-1773).
+    Mixed builds writing one file corrupted a live home, and a file upgraded to
+    the 2.x storage format can never be opened by 1.x again."""
+
+    def __init__(self, home: str, written_by: str, running: str) -> None:
+        self.written_by = written_by
+        self.running = running
+        super().__init__(
+            f"{home} is written by DuckDB {written_by}, and this trd runs DuckDB {running}. "
+            "Two builds writing one database can corrupt it, so this write is refused. "
+            f"Reinstall this trd so it has DuckDB {written_by} (uv tool install --editable . "
+            "--reinstall, deploy/live-runner.sh install, or redeploy the image). To change "
+            "the version on purpose, upgrade every writer together: deploy/README.md, "
+            '"DuckDB version".'
+        )
+
+
 class HostWriteRefusedError(TrdError):
     """A read-write open of a home that k3s pods write, from outside the cluster
     (SB-1910). DuckDB's file lock does not cross the Mac/VM share, so a host

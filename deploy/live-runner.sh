@@ -75,6 +75,7 @@ if [[ "${1:-}" == install ]]; then
     echo "$SHA" > "$RUNNER_HOME/VERSION"
     rm -rf "$TMP"
     echo "installed $SHA → $RUNNER_HOME ($("$RUNNER_HOME/venv/bin/trd" version | head -1))"
+    echo "duckdb $("$RUNNER_HOME/venv/bin/python" -c 'import duckdb; print(duckdb.__version__)')"
     # The IRA report (alloc-report.sh) opens its home READ-ONLY, and a read-only
     # open refuses a database behind this build (SB-1453). Nothing unattended
     # writes that home, so a new migration would sit pending and the 16:25 report

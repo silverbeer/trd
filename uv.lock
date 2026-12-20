@@ -1164,7 +1164,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", extras = ["vertex"], marker = "extra == 'vertex'", specifier = ">=1.4" },
-    { name = "duckdb", specifier = ">=1.2" },
+    { name = "duckdb", specifier = "==1.5.3" },
     { name = "lxml", specifier = ">=6.1.1" },
     { name = "pydantic", specifier = ">=2.10" },
     { name = "pydantic-ai-slim", extras = ["anthropic"], marker = "extra == 'ai'", specifier = ">=2.40" },

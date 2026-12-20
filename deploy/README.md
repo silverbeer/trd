@@ -75,6 +75,30 @@ launchctl start io.silverbeer.trd.sundayprep
 cat "$TRD_HOME/prep/cron.log"
 ```
 
+## DuckDB version
+
+Every process that writes a home must run the same DuckDB build: the k3s image, the live
+runner's venv, the `uv tool` copy and the repo venv. Mixed 1.5 and 2.0 writers corrupted a
+live home (SB-1773). Three things keep them together:
+
+- `pyproject.toml` pins one exact version, so installs that do not read `uv.lock` get it too.
+- Each home records its writer in `.duckdb-version`. A different build is refused for
+  writing, and the message names both versions. Reading only warns.
+- `trd engine status --json` carries `duckdb_version` (this install) and
+  `duckdb_written_by` (the home).
+
+DuckDB 2.x writes a storage format 1.x cannot open, and there is no way back except a
+backup. To change the version, move every writer together, outside market hours:
+
+1. Suspend every CronJob that mounts a home, and stop the live runner and the other
+   launchd jobs.
+2. Copy each home's `trd.duckdb` (and `trd.duckdb.wal`, if there is one) somewhere safe.
+3. Change the pin, run `uv lock`, merge, then rebuild the image, run
+   `deploy/live-runner.sh install` and `uv tool install --editable . --reinstall`.
+4. Delete `.duckdb-version` from each home. The next writer stamps the new version.
+   Never delete it just to get past the refusal.
+5. Resume the CronJobs and the launchd jobs.
+
 ## The iCloud single-writer rule
 
 DuckDB is single-writer and the whole file syncs through iCloud. The Sunday job

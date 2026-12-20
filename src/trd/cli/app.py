@@ -102,6 +102,7 @@ from trd.db.connection import (
     connect,
     connect_read_only,
     refuse_host_writer,
+    refuse_other_duckdb,
     release_host_writes,
 )
 from trd.engine.bars import DAILY
@@ -2102,6 +2103,7 @@ def restore(
     db_path = settings.db_path
     # Before anything is deleted: --force on a k3s-owned home must be refused
     # here, not by connect() after the database is already gone (SB-1910).
+    refuse_other_duckdb(db_path)
     refuse_host_writer(db_path)
     if force and db_path.exists():
         # Rebuild from scratch — restore is insert-only into a fresh database.

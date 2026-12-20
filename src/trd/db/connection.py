@@ -13,6 +13,7 @@ import duckdb
 
 from trd.errors import (
     DatabaseBusyError,
+    DuckDBVersionError,
     HostWriteInProgressError,
     HostWriteRefusedError,
     SchemaBehindError,
@@ -160,12 +161,50 @@ def refuse_host_writer(db_path: Path) -> None:
         _host_writes.add(home)
 
 
+# The DuckDB build that writes this home, one line (SB-1773). A file beside the
+# database, not a table in it: the check has to happen before DuckDB opens the
+# file, because opening is already enough for a newer build to change it.
+DUCKDB_VERSION_STAMP = ".duckdb-version"
+
+
+def duckdb_written_by(db_path: Path) -> str | None:
+    """The DuckDB build stamped on this home, or None when it has no stamp."""
+    try:
+        return (db_path.parent / DUCKDB_VERSION_STAMP).read_text().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def refuse_other_duckdb(db_path: Path) -> None:
+    """Refuse to write a home another DuckDB build writes. An unstamped home
+    passes: the first writer stamps it.
+
+    Called by `connect`, and first by any command that deletes files in the
+    home before it connects (`restore --force`)."""
+    written_by = duckdb_written_by(db_path)
+    if written_by is not None and written_by != duckdb.__version__:
+        raise DuckDBVersionError(str(db_path.parent), written_by, duckdb.__version__)
+
+
+def _stamp_duckdb(db_path: Path) -> None:
+    """Record this build as the home's writer. Called holding the writer lock.
+    Renamed into place, so no reader ever sees half a version."""
+    if duckdb_written_by(db_path) is not None:
+        return
+    stamp = db_path.parent / DUCKDB_VERSION_STAMP
+    tmp = stamp.with_name(f"{stamp.name}.{os.getpid()}.tmp")
+    tmp.write_text(duckdb.__version__ + "\n")
+    tmp.replace(stamp)
+
+
 def connect(db_path: Path) -> duckdb.DuckDBPyConnection:
     """Open (creating if needed) the database and bring schema up to date.
 
     Retries while another process holds the single-writer lock. See _BACKOFF_SECONDS.
-    Refuses a k3s-owned home from outside the cluster (refuse_host_writer).
+    Refuses a k3s-owned home from outside the cluster (refuse_host_writer) and a
+    home another DuckDB build writes (refuse_other_duckdb).
     """
+    refuse_other_duckdb(db_path)
     refuse_host_writer(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     waits = _backoff()
@@ -181,6 +220,7 @@ def connect(db_path: Path) -> duckdb.DuckDBPyConnection:
                 raise DatabaseBusyError() from exc
             time.sleep(waits[attempt])
             continue
+        _stamp_duckdb(db_path)
         apply_migrations(conn)
         return conn
     raise AssertionError("unreachable")  # pragma: no cover
@@ -197,10 +237,20 @@ def connect_read_only(db_path: Path) -> duckdb.DuckDBPyConnection:
     is refused here with SchemaBehindError, before any query can trip over a
     column it lacks (SB-1453). Same lock retry as `connect`, since a scan
     holding the writer lock keeps readers out too.
+
+    A home another DuckDB build writes is only warned about: reading cannot
+    corrupt it, and refusing would blind the tools used to look into it.
     """
     if not db_path.exists():
         # DuckDB cannot create a file read-only; its own error is a raw IOException.
         raise TrdError(f"No database at {db_path}. Run 'trd init' first.")
+    written_by = duckdb_written_by(db_path)
+    if written_by is not None and written_by != duckdb.__version__:
+        print(
+            f"WARNING: {db_path.parent} is written by DuckDB {written_by}; this trd runs "
+            f"{duckdb.__version__}. Reading anyway; a write would be refused.",
+            file=sys.stderr,
+        )
     waits = _backoff()
     for attempt in range(len(waits) + 1):
         try:

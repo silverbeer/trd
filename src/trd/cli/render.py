@@ -2434,7 +2434,15 @@ def _status_dashboard(status: EngineStatus, mode: str, trading: str) -> Renderab
                 f"{status.scans_today} today · build {status.build}[/dim]"
             )
         )
-    lines.append(Text(str(status.db_path), style="dim"))
+    lines.append(Text(f"{status.db_path} · duckdb {status.duckdb_version}", style="dim"))
+    if status.duckdb_written_by not in (None, status.duckdb_version):
+        lines.append(
+            Text(
+                f"⚠ this home is written by duckdb {status.duckdb_written_by}: "
+                "this trd may read it, not write it",
+                style="yellow",
+            )
+        )
     border = "red" if status.halted or status.config_refused else ("bold red" if live else "cyan")
     top = hero(status.account, lines, border=border, subtitle="💵 live" if live else "paper")
 
