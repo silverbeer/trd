@@ -95,6 +95,38 @@ def _int(value: Any) -> int | None:
     return int(f)
 
 
+def _first(info: dict[str, Any], *keys: str) -> Any:
+    """The first of `keys` that `info` carries a value for.
+
+    Yahoo names one number twice in `info` (regularMarketPrice and currentPrice,
+    from the quote and the quoteSummary halves of the fetch) and either half can
+    come back empty, so each quote field reads the regular-session name first
+    and falls back to the other.
+    """
+    for key in keys:
+        value = info.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def _quote_from_info(symbol: str, info: dict[str, Any]) -> Quote:
+    price = _dec(_first(info, "regularMarketPrice", "currentPrice"))
+    if price is None:
+        raise ProviderError(f"No price available for {symbol}")
+    return Quote(
+        symbol=symbol,
+        price=price,
+        prev_close=_dec(_first(info, "regularMarketPreviousClose", "previousClose")),
+        year_high=_dec(info.get("fiftyTwoWeekHigh")),
+        year_low=_dec(info.get("fiftyTwoWeekLow")),
+        day_high=_dec(_first(info, "regularMarketDayHigh", "dayHigh")),
+        day_low=_dec(_first(info, "regularMarketDayLow", "dayLow")),
+        volume=_int(_first(info, "regularMarketVolume", "volume")),
+        avg_volume=_int(_first(info, "averageDailyVolume3Month", "averageVolume")),
+    )
+
+
 class YFinanceProvider:
     """MarketDataProvider backed by yfinance (unofficial Yahoo Finance).
 
@@ -103,32 +135,23 @@ class YFinanceProvider:
     """
 
     def get_quote(self, symbol: str) -> Quote:
+        """One quote from Yahoo's quote endpoint (`Ticker.info`).
+
+        yfinance 1.9 deprecated `Ticker.fast_info`, which this used before
+        (SB-2275). `info` is the replacement it names, and it is the better
+        source: `fast_info.previous_close` was the prior day's last HOURLY bar
+        with extended hours included — the after-hours price, not the close —
+        and its 52-week range and volume came from a chart series that a
+        reverse split had left unadjusted. `info` reads Yahoo's own regular-
+        session fields. Measured 2026-12-21 over the 212-name union of the
+        engine universes, 8 threads: 636 requests / 5.6s vs 424 / 5.0s, no 429s.
+        """
         symbol = symbol.upper()
         try:
-            fast = yf.Ticker(symbol).fast_info
-            price = _dec(fast.last_price)
-            prev_close = _dec(fast.previous_close)
-            year_high = _dec(getattr(fast, "year_high", None))
-            year_low = _dec(getattr(fast, "year_low", None))
-            day_high = _dec(getattr(fast, "day_high", None))
-            day_low = _dec(getattr(fast, "day_low", None))
-            volume = _int(getattr(fast, "last_volume", None))
-            avg_volume = _int(getattr(fast, "three_month_average_volume", None))
+            info = yf.Ticker(symbol).info
         except Exception as exc:
-            raise ProviderError(f"Quote fetch failed for {symbol}: {exc}") from exc
-        if price is None:
-            raise ProviderError(f"No price available for {symbol}")
-        return Quote(
-            symbol=symbol,
-            price=price,
-            prev_close=prev_close,
-            year_high=year_high,
-            year_low=year_low,
-            day_high=day_high,
-            day_low=day_low,
-            volume=volume,
-            avg_volume=avg_volume,
-        )
+            raise _failed("Quote fetch", symbol, exc) from exc
+        return _quote_from_info(symbol, info or {})
 
     def get_quotes(self, symbols: Sequence[str]) -> dict[str, Quote]:
         """Batch quotes, fetched concurrently.
