@@ -83,6 +83,10 @@ class Strategy(ABC):
     trend_sessions: ClassVar[int] = 200
     # Engine-timeframe history the trigger needs, in sessions.
     signal_sessions: ClassVar[int] = 20
+    # Whether 'engine init' turns the rule on when no --strategies is given.
+    # A rule still being measured is registered (backtest, edge, sweep can run
+    # it) but stays off a new engine until someone names it (SB-2301).
+    default: ClassVar[bool] = True
 
     def warmup_bars(self, timeframe: str = DAILY) -> int:
         """Bars of the engine's timeframe needed before the rule can fire.

@@ -206,6 +206,7 @@ trd exit set ABBV --account paper-agent --stop 221 [--target 244.81] [--note ...
 trd exit ls|check|rm [--account NAME]  # ls = all triggers vs latest close; check = only breaches
                                       # rule fires on a daily CLOSE beyond the level (run trd sync)
 trd indicators NVDA                   # indicator panel with plain-English readings
+                                      # 'trd indicator add stoch' follows the slow stochastic
 trd indicator ls|catalog|add|rm|info  # manage followed indicators (trd indicator add ema -p period=8)
 trd dca set --account dca --monthly 100 --day 15 --alloc SPY=40 --alloc QQQ=40 --alloc SMH=10 --alloc ARKX=10
                                       # DCA plan on ANY account; real accounts: you execute at
@@ -600,6 +601,22 @@ trd engine edge [--samples K] [--seed N] [--json]
                                       # MEASURED 2026-10-16, day engine, 891 taken: net -0.01R
                                       # ±0.06 — no entry edge. Read-only. 'trd learn entry-edge'
 trd engine rules                      # what each entry strategy looks for + the 5 exit rules
+                                      # GREEN DOT (SB-2301): 'stoch' indicator (slow stochastic
+                                      # 10,4,4: fast/slow) + rules green_dot (fast crosses slow,
+                                      # slow was < 50, close > 200-day) and green_dot_bb (+ low
+                                      # touched the lower Bollinger band 15/2 in 3 sessions).
+                                      # Registered with default=False: 'engine init' leaves them
+                                      # off unless named in --strategies; backtest takes them.
+                                      # MEASURED 2026-12-22, swing (10y, intrabar, 10 x $100):
+                                      # green_dot alone +0.115R +/-0.016 n=2,649, halves +0.102/
+                                      # +0.128, return 195%, DD -9.6%; green_dot_bb +0.108R
+                                      # n=1,528; slow < 20 instead of 50 +0.054R n=1,144 (worse);
+                                      # pullback alone +0.043R, macd_cross +0.118R for scale.
+                                      # In the engine's set: ADDED to the 4 = 0.125R -> 0.115R,
+                                      # 343% -> 316% (dilutes); SWAPPED for pullback = 0.131R
+                                      # +/-0.016, 351%, max DD -22.5% -> -13.5% (R within noise,
+                                      # drawdown lower). Survivor universe and close fills flatter
+                                      # every row alike; no live config change on this alone
 trd engine why SYMBOL                 # why THIS trade was taken: the numbers the rule saw at entry,
                                       # what each indicator means, and which exit is in force
 trd engine runs [-n N] [--today]      # scan history + interval between passes; ⚠ marks missing scans

@@ -112,3 +112,33 @@ def atr(
         prev = (prev * (period - 1) + trs[i]) / period
         out[i] = prev
     return out
+
+
+def stochastic(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    period: int = 10,
+    smooth_k: int = 4,
+    smooth_d: int = 4,
+) -> tuple[list[float | None], list[float | None]]:
+    """(fast, slow) slow stochastic. Raw %K = where the close sits inside the
+    last `period` bars' high-low range, 0-100; fast = SMA(smooth_k) of raw %K,
+    slow = SMA(smooth_d) of fast. A flat range (high == low) reads 50."""
+    n = len(closes)
+    raw: list[float] = []
+    for i in range(period - 1, n):
+        hh = max(highs[i - period + 1 : i + 1])
+        ll = min(lows[i - period + 1 : i + 1])
+        raw.append(100 * (closes[i] - ll) / (hh - ll) if hh > ll else 50.0)
+
+    def place(values: list[float | None], offset: int) -> list[float | None]:
+        out: list[float | None] = [None] * n
+        for j, v in enumerate(values):
+            out[offset + j] = v
+        return out
+
+    fast_v = [v for v in sma(raw, smooth_k) if v is not None]
+    slow_v = [v for v in sma(fast_v, smooth_d) if v is not None]
+    fast_off = period - 1 + smooth_k - 1
+    return place(list(fast_v), fast_off), place(list(slow_v), fast_off + smooth_d - 1)
