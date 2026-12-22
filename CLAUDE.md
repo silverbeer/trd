@@ -574,6 +574,18 @@ trd engine human brief [--date ISO] [--notify] [--json]
                                       # --notify = PRIVATE alert chat, nothing on a date with no
                                       # session. --json {message, sent, brief}. k3s: trd-human-brief,
                                       # 16:45 ET weekdays, applied by --live. 'trd learn human-brief'
+                                      # GREEN DOTS (SB-2302): a section of every name whose
+                                      # green_dot rule (SB-2301) fired on the session, strongest
+                                      # first, sized for one human slot (the sleeve's percent
+                                      # exits when set); owned/in-flight names listed last and
+                                      # marked; FLUSH flagged when dots fire on >= 20% of the
+                                      # screened names at once (a market-wide dip and bounce)
+trd engine human dots [--date ISO] [--notify] [--json]
+                                      # the green dots alone, any time (SB-2302). During the
+                                      # session the stored bar is the morning sync's, so a dot is
+                                      # PROVISIONAL until the close. Read-only, no network. Each
+                                      # live scan publishes --json as dots.json; Telegram /dots
+                                      # reads it (tags stripped)
 trd engine human study [--horizon N] [--samples K] [--seed N] [--json]
                                       # does 'stretched and turned' beat a random universe name
                                       # bought the SAME DAY? Every fresh firing, paired, priced with
@@ -1162,6 +1174,7 @@ trd bot serve [--passes N]            # Telegram command bot: /add SYM [engines]
                                       # to the live home, applied as 'human set
                                       # --hot-target-pct N' (0 = off)
                                       # /record (SB-2197): wins vs losses from live.json
+                                      # /dots (SB-2302): green dots from dots.json
                                       # /target SYM N, /run SYM [off] (SB-2196): applied as
                                       # 'human target' / 'human run'
 trd bot check                         # validate the bot's config without taking the poll slot

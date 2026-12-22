@@ -25,6 +25,7 @@ each engine's home, and each engine drains only its own.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -185,6 +186,7 @@ MENU = [
     ("engines", "Which engines this bot can drive"),
     ("live", "Live engine right now: ENGINE vs HUMAN, today's P&L"),
     ("record", "Wins vs losses on the live engine: today and since start"),
+    ("dots", "Green dots: names whose dip just turned up, sized for a human slot"),
     ("buy", "Buy a name into a live HUMAN slot (you approve in your broker app)"),
     ("sell", "Sell a live HUMAN-slot position (you approve in your broker app)"),
     ("hot", "Hot-day target for HUMAN winners, percent above entry (0 = off)"),
@@ -207,6 +209,7 @@ HELP = "\n".join(
         "Live engine (real money):",
         "/live                   right now: worth, today, 🤖 ENGINE and 🧑 HUMAN",
         "/record                 wins vs losses: engine, human, by hand",
+        "/dots                   green dots: a dip in an uptrend turning up",
         "/buy SYM                buy SYM into a human slot",
         "/sell SYM               sell a human-slot position",
         "/hot N                  on a hot day, let human winners run to +N% (0 = off)",
@@ -226,6 +229,7 @@ HELP = "\n".join(
 )
 
 LIVE_SNAPSHOT = "live.json"
+DOTS_SNAPSHOT = "dots.json"
 
 # A /live snapshot older than this during the session is said to be stale: the
 # live scan publishes every five minutes, so three missed passes is a problem.
@@ -273,6 +277,8 @@ def parse(text: str, engines: list[EngineTarget]) -> Command:
         return Command(kind="live", engines=[])
     if verb == "record":
         return Command(kind="record", engines=[])
+    if verb == "dots":
+        return Command(kind="dots", engines=[])
 
     if verb in ("buy", "sell"):
         # Real money: the slash is required, so a stray "buy" in chat is not an
@@ -699,6 +705,8 @@ class CommandBot:
             return Reply(self._live())
         if command.kind == "record":
             return Reply(self._record())
+        if command.kind == "dots":
+            return Reply(self._dots())
         if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
             live = self._live_engine()
             if live is None:
@@ -849,6 +857,22 @@ class CommandBot:
                 f"[{engine.name}] no record in the live snapshot yet — the next live "
                 "scan publishes it."
             )
+
+    def _dots(self) -> str:
+        """/dots (SB-2302): the green dots each live scan publishes in dots.json."""
+        engine = self._live_engine()
+        if engine is None:
+            return "No live engine among this bot's engines."
+        raw = read_snapshot(engine.home, DOTS_SNAPSHOT)
+        if raw is None:
+            return f"[{engine.name}] no green dots published yet — each live scan writes them."
+        try:
+            message = str(json.loads(raw)["message"])
+        except (ValueError, KeyError, TypeError):
+            return f"[{engine.name}] green dots snapshot unreadable"
+        # The snapshot carries the alert chat's HTML; replies go without
+        # parse_mode, so the tags come off here.
+        return html.unescape(re.sub(r"<[^>]+>", "", message))
 
     def _published(self, engines: list[EngineTarget], name: str) -> str:
         blocks = []

@@ -212,6 +212,13 @@ if grep -Eq '"mode": ?"live"' "${TRD_HOME}/status.json" 2>/dev/null; then
         rm -f "${TRD_HOME}/live.json.tmp"
         echo "could not publish live.json (scan itself succeeded)"
     fi
+    # Green dots for the bot's /dots (SB-2302): read-only, stored bars only.
+    if trd engine human dots --json > "${TRD_HOME}/dots.json.tmp" 2>/dev/null; then
+        mv "${TRD_HOME}/dots.json.tmp" "${TRD_HOME}/dots.json"
+    else
+        rm -f "${TRD_HOME}/dots.json.tmp"
+        echo "could not publish dots.json (scan itself succeeded)"
+    fi
 fi
 
 # Full engine state (config, signals, positions with stops/targets/trail marks)
