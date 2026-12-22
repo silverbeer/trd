@@ -522,7 +522,10 @@ trd engine human target SYM N         # ONE human position's take-profit -> entr
                                       # moves. A let-run position keeps it but skips targets.
                                       # Telegram: /target SYM N. A human target sell's reason
                                       # names its percent ("hit the +3% target"), not target_r
-trd engine human buy SYM [--note T] [--limit P] [--notify]   # you pick the ENTRY, the engine runs the EXIT
+trd engine human buy SYM [--note T] [--limit P] [--amount D] [--notify]   # you pick the ENTRY, the engine runs the EXIT
+                                      # --amount D (SB-2300): spend D instead of one full slot
+                                      # (0 < D <= a slot) — losses on closed picks can leave human
+                                      # cash a few dollars short of the last slot. Exits unchanged
 trd engine human run SYM [--off]      # let it run: skip target + time exit (stop/trail/indicator stay)
                                       # Telegram: /run SYM, /run SYM off (SB-2196). Declining a
                                       # target sell in the broker app only cancels THAT intent:

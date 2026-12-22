@@ -5309,6 +5309,14 @@ def engine_human_buy(
             "order. Default: the quote +/- 0.5%.",
         ),
     ] = None,
+    amount: Annotated[
+        float | None,
+        typer.Option(
+            "--amount",
+            help="Spend this many dollars instead of one full slot (at most one slot): "
+            "for when human cash is a little short of a slot.",
+        ),
+    ] = None,
     as_json: JsonOpt = False,
 ) -> None:
     """Buy SYMBOL into a human slot: a buy order sized to one slot, with the
@@ -5322,7 +5330,9 @@ def engine_human_buy(
     _use_json(as_json)
     service = _human_service()
     try:
-        result = service.buy(symbol, datetime.now(), note=note, limit=_limit(limit))
+        result = service.buy(
+            symbol, datetime.now(), note=note, limit=_limit(limit), amount=_limit(amount)
+        )
     except TrdError as exc:
         _fail(exc)
         return
