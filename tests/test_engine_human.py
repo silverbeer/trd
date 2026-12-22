@@ -786,3 +786,60 @@ def test_cli_human_set_percent_exits(cli_env: FakeProvider):
 
     half = runner.invoke(app, ["engine", "human", "set", "--atr-exits", "--stop-pct", "2"])
     assert half.exit_code == 1 and "give it alone" in half.output
+
+
+# ------------------------------------------------- buying less than a slot (SB-2300)
+
+
+def test_amount_sizes_the_buy_below_one_slot(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    full = human.buy("AAA", MONDAY).intent.intent
+    OrderIntentRepo(conn).update(full.id, status=IntentStatus.CANCELLED, resolved_at=MONDAY)
+
+    result = human.buy("AAA", MONDAY, amount=D("2000"))
+
+    intent = result.intent.intent
+    assert result.size == D("2000")
+    assert intent.notional <= D("2000")
+    assert intent.quantity < full.quantity
+    # Same exits as a full slot: only the size changes.
+    assert intent.stop_price == full.stop_price
+    assert intent.target_price == full.target_price
+
+
+def test_amount_is_capped_at_one_slot(engine, human, conn, provider):
+    _sleeve(engine, human, conn, provider, "AAA")
+    with pytest.raises(TrdError, match="more than one human slot"):
+        human.buy("AAA", MONDAY, amount=D("5000.01"))
+    with pytest.raises(TrdError, match="more than \\$0"):
+        human.buy("AAA", MONDAY, amount=D("0"))
+    assert OrderIntentRepo(conn).list_open(engine.account().id) == []
+
+
+def test_amount_fills_a_slot_the_losses_left_short(engine, human, conn, provider):
+    _names(conn, provider, "AAA", "BBB")
+    _live(engine, ["AAA", "BBB"])
+    human.set(MONDAY, slots=1, capital=D("5000"), max_loss=D("4000"), no_bridge=True)
+    intent, position = _bought(engine, human, conn, "AAA", price="100")
+    sell = OrderIntentRepo(conn).insert(
+        account_id=engine.account().id,
+        instrument_id=position.instrument_id,
+        side=Side.SELL,
+        quantity=intent.quantity,
+        ref_price=D("90"),
+        reason="stopped",
+        strategy=HUMAN_STRATEGY,
+        created_at=FILLED,
+        position_id=position.id,
+        rule="stop",
+    )
+    FillIngestService(conn).ingest(
+        _snap([_order(sell, "AAA", price="90", order_id="ord-2")]), FILLED
+    )
+    settled = MONDAY + timedelta(days=1)
+    with pytest.raises(TrdError, match="human sleeve"):
+        human.buy("BBB", settled)
+
+    result = human.buy("BBB", settled, amount=D("4000"))
+
+    assert result.intent.intent.notional <= D("4000")

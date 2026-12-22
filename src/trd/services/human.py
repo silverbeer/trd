@@ -347,9 +347,15 @@ class HumanService:
         at: datetime,
         note: str | None = None,
         limit: Decimal | None = None,
+        amount: Decimal | None = None,
     ) -> HumanBuy:
         """Ask for a human buy: a buy intent sized to one human slot, with the
         engine's own entry plan. Nothing is bought until the broker fills it.
+
+        `amount` (SB-2300) buys LESS than one slot: losses on closed picks can
+        leave the sleeve's cash a few dollars short of a full slot, which would
+        otherwise strand the last one. It is capped at one slot, never above;
+        everything else (exits, cash check, slot count) is unchanged.
 
         Every refusal comes before any write. Outside the session (SB-1964) the
         broker executes only whole-share limit orders, until the after-hours
@@ -375,7 +381,17 @@ class HumanService:
             )
         # The window and --limit are checked before anything is written; the order
         # is priced below, once the quote is in.
-        order_timing(at, Side.BUY, Decimal(1), Decimal(1), limit=limit, budget=sleeve.size)
+        budget = sleeve.size
+        if amount is not None:
+            if amount <= 0:
+                raise TrdError("--amount must be more than $0.")
+            if amount > sleeve.size:
+                raise TrdError(
+                    f"--amount {amount} is more than one human slot ({sleeve.size}). "
+                    "A slot is the ceiling: 'trd engine human set' changes its size."
+                )
+            budget = amount
+        order_timing(at, Side.BUY, Decimal(1), Decimal(1), limit=limit, budget=budget)
         # A human order that lapsed with no scan since to sweep it (an after-hours
         # limit past 20:00, a queued buy past its close) must not hold its name,
         # slot or cash against this one (SB-1964). Human BUYS only: a lapsed exit
@@ -442,7 +458,7 @@ class HumanService:
                 f"({YOUNG_MIN_ATR_SESSIONS + 1} bars). Try again in a few sessions."
             )
         plan, skip = plan_entry(
-            bars, sleeve.size, config.exit_params, SizingMode.EXPOSURE, atr_period=atr_sessions
+            bars, budget, config.exit_params, SizingMode.EXPOSURE, atr_period=atr_sessions
         )
         if plan is None:
             raise TrdError(f"{instrument.symbol}: {skip or 'cannot be sized'}.")
@@ -451,7 +467,7 @@ class HumanService:
         if (pct := sleeve.percent_exits()) is not None:
             # Size stays exposure (one slot's dollars); only the exits change.
             stop_price, target_price = percent_levels(price, *pct)
-        timing = order_timing(at, Side.BUY, plan.quantity, price, limit=limit, budget=sleeve.size)
+        timing = order_timing(at, Side.BUY, plan.quantity, price, limit=limit, budget=budget)
         # An after-hours order buys whole shares at most at its limit.
         cost = timing.quantity * (timing.limit_price or price)
         cash = self.engine.human_cash(at.date())
@@ -481,7 +497,7 @@ class HumanService:
         return HumanBuy(
             symbol=instrument.symbol,
             intent=OrderIntentRow(intent=intent, instrument=instrument),
-            size=sleeve.size,
+            size=budget,
             buying_power=cash.buying_power,
             backfilled=backfilled,
             atr_sessions=atr_sessions,
