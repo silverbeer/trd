@@ -67,7 +67,14 @@ def downtrend(n: int = 260, base: float = 200.0):
 
 
 def test_registries_are_populated():
-    assert sorted(STRATEGIES) == ["breakout", "macd_cross", "momentum", "pullback"]
+    assert sorted(STRATEGIES) == [
+        "breakout",
+        "green_dot",
+        "green_dot_bb",
+        "macd_cross",
+        "momentum",
+        "pullback",
+    ]
     assert [rule.key for rule in EXIT_RULES] == [
         "stop",
         "trail",

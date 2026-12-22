@@ -615,7 +615,11 @@ class EngineService:
         if capital is not None and capital <= 0:
             raise TrdError("Capital must be positive (omit it to leave the cash ledger off).")
 
-        keys = strategies if strategies is not None else sorted(STRATEGIES)
+        keys = (
+            strategies
+            if strategies is not None
+            else sorted(k for k, s in STRATEGIES.items() if s.default)
+        )
         unknown = [k for k in keys if k not in STRATEGIES]
         if unknown:
             known = ", ".join(sorted(STRATEGIES))

@@ -268,3 +268,42 @@ class VolumeRatio(Indicator):
 
     def required_bars(self, **params: Any) -> int:
         return params["period"] + 1
+
+
+@register
+class Stochastic(Indicator):
+    key = "stoch"
+    name = "Stochastic (slow)"
+    category = Category.MOMENTUM
+    default_params = {"period": 10, "k": 4, "d": 4}
+    components = ["fast", "slow"]
+    description = (
+        "Where the close sits inside the last N days' high-low range: 0 = at the low, "
+        "100 = at the high. 'fast' is a short average of that, 'slow' an average of fast. "
+        "Under 50 = the stock has been pulling back; fast crossing back above slow = it "
+        "has started to turn up (the 'green dot', in an uptrend)."
+    )
+
+    def compute(self, bars: Sequence[Bar], **params: Any) -> dict[str, list[float | None]]:
+        fast, slow = m.stochastic(
+            [float(b.high) for b in bars],
+            [float(b.low) for b in bars],
+            closes(bars),
+            params["period"],
+            params["k"],
+            params["d"],
+        )
+        return {"fast": fast, "slow": slow}
+
+    def interpret(self, series: dict[str, list[float | None]], bars: Sequence[Bar]) -> str:
+        fast, slow = latest(series["fast"]), latest(series["slow"])
+        if fast is None or slow is None:
+            return "not enough history yet"
+        zone = (
+            "pulled back" if slow < 50 else "near its recent highs" if slow >= 80 else "mid-range"
+        )
+        turn = "turning up" if fast > slow else "still falling"
+        return f"fast {fast:.0f} / slow {slow:.0f} — {zone}, {turn}"
+
+    def required_bars(self, **params: Any) -> int:
+        return params["period"] + params["k"] + params["d"] - 2

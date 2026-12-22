@@ -1,7 +1,7 @@
 """Entry strategies.
 
 Each rule answers one question — "why would I buy this *today*?" — and refuses to
-fire unless every condition lines up. All four require the trend filter (price
+fire unless every condition lines up. Every rule requires the trend filter (price
 above the 200-day) because buying weakness in a downtrend is how paper accounts
 learn expensive lessons.
 
@@ -36,6 +36,13 @@ CHANNEL_SESSIONS = 20
 RSI_SESSIONS = 14
 VOLUME_SESSIONS = 20
 MACD_SESSIONS = (12, 26, 9)
+# The green dot (SB-2301): slow stochastic 10,4,4, the fast line crossing back
+# above the slow while the slow sits under GREEN_DOT_ZONE.
+STOCH_SESSIONS = (10, 4, 4)
+GREEN_DOT_ZONE = 50.0
+# The Bollinger variant: the low touched the lower band within this many sessions.
+BAND_SESSIONS = (15, 2.0)
+BAND_TOUCH_SESSIONS = 3
 # How far back "RSI dipped recently" looks, for the pullback rule.
 DIP_SESSIONS = 3
 
@@ -230,5 +237,102 @@ class MacdCross(Strategy):
                 f"MACD histogram crossed up to {hist:+.2f} from {hist_prev:+.2f} with price "
                 f"{(price / sma200 - 1) * 100:.1f}% above the 200-day — momentum turning "
                 "inside an uptrend"
+            ),
+        )
+
+
+def _green_dot(ctx: StrategyContext) -> tuple[float, float, float, float, float] | None:
+    """The green dot's shared trigger: (price, sma200, fast, slow, slow_prev) when
+    the fast stochastic crossed above the slow this bar, from a pullback, in an
+    uptrend; else None."""
+    bars = ctx.bars
+    price = float(bars[-1].close)
+    sma200 = last(indicator("sma", ctx.daily, period=TREND_SLOW_SESSIONS)["value"])
+    period, k, d = STOCH_SESSIONS
+    stoch = indicator("stoch", bars, period=ctx.periods(period), k=ctx.periods(k), d=ctx.periods(d))
+    fast, slow = last(stoch["fast"]), last(stoch["slow"])
+    fast_prev, slow_prev = prior(stoch["fast"], 1), prior(stoch["slow"], 1)
+    if None in (sma200, fast, slow, fast_prev, slow_prev):
+        return None
+    assert sma200 is not None and fast is not None and slow is not None
+    assert fast_prev is not None and slow_prev is not None
+    if price <= sma200:
+        return None
+    if not (fast > slow and fast_prev <= slow_prev):
+        return None
+    if slow_prev >= GREEN_DOT_ZONE:
+        return None
+    return price, sma200, fast, slow, slow_prev
+
+
+def _green_dot_score(price: float, sma200: float, slow_prev: float) -> float:
+    depth = clamp01((GREEN_DOT_ZONE - slow_prev) / GREEN_DOT_ZONE)
+    trend = clamp01((price / sma200 - 1) / 0.20)
+    return clamp01(0.3 + 0.4 * depth + 0.3 * trend)
+
+
+@register
+class GreenDot(Strategy):
+    key = "green_dot"
+    name = "Green Dot"
+    description = (
+        "Dr. Eric Wish's 'green dot', as the trading videos draw it: a slow stochastic "
+        "(10,4,4) whose fast line crosses back above the slow line while the slow line "
+        "is under 50, in a name above its 200-day. A dip inside an uptrend that has "
+        "started to turn up. Off by default: being measured (SB-2301)."
+    )
+    trend_sessions = TREND_SLOW_SESSIONS
+    signal_sessions = sum(STOCH_SESSIONS)
+    default = False
+
+    def evaluate(self, ctx: StrategyContext) -> StrategySignal | None:
+        hit = _green_dot(ctx)
+        if hit is None:
+            return None
+        price, sma200, fast, slow, slow_prev = hit
+        return StrategySignal(
+            strategy=self.key,
+            score=_green_dot_score(price, sma200, slow_prev),
+            reason=(
+                f"stochastic turned up from {slow_prev:.0f} (fast {fast:.0f} crossed slow "
+                f"{slow:.0f}) with price {(price / sma200 - 1) * 100:.1f}% above the "
+                "200-day — green dot: a dip in an uptrend turning up"
+            ),
+        )
+
+
+@register
+class GreenDotBand(Strategy):
+    key = "green_dot_bb"
+    name = "Green Dot + lower band"
+    description = (
+        "The green dot, only after a deeper dip: the low touched the lower Bollinger "
+        "band (15 sessions, 2 deviations) within the last 3 sessions. The TradingView "
+        "'Green Dot with Lower BB Touch' variant. Off by default: being measured (SB-2301)."
+    )
+    trend_sessions = TREND_SLOW_SESSIONS
+    signal_sessions = max(sum(STOCH_SESSIONS), BAND_SESSIONS[0] + BAND_TOUCH_SESSIONS)
+    default = False
+
+    def evaluate(self, ctx: StrategyContext) -> StrategySignal | None:
+        hit = _green_dot(ctx)
+        if hit is None:
+            return None
+        price, sma200, fast, slow, slow_prev = hit
+        bars = ctx.bars
+        period, mult = BAND_SESSIONS
+        lower = indicator("bollinger", bars, period=ctx.periods(period), mult=mult)["lower"]
+        touch = ctx.periods(BAND_TOUCH_SESSIONS)
+        window = list(zip(bars[-touch:], lower[-touch:], strict=True))
+        if not any(band is not None and float(bar.low) <= band for bar, band in window):
+            return None
+        return StrategySignal(
+            strategy=self.key,
+            score=_green_dot_score(price, sma200, slow_prev),
+            reason=(
+                f"tagged the lower Bollinger band, then the stochastic turned up from "
+                f"{slow_prev:.0f} (fast {fast:.0f} over slow {slow:.0f}) with price "
+                f"{(price / sma200 - 1) * 100:.1f}% above the 200-day — a deep dip in an "
+                "uptrend turning up"
             ),
         )
