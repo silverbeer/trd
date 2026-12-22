@@ -27,16 +27,23 @@ and no provider is called.
 import math
 import random
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 
 from pydantic import BaseModel, computed_field
 
-from trd.data.market_calendar import MARKET_HOLIDAYS
+from trd.data.market_calendar import MARKET_HOLIDAYS, session_close
+from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.bars import DAILY, BarSource
-from trd.engine.base import indicator
+from trd.engine.base import StrategyContext, indicator
 from trd.models import DailyBar, Instrument, Side, SizingMode, is_human
-from trd.services.engine import EngineService, entry_levels, plan_entry, stop_distance
+from trd.services.engine import (
+    EngineService,
+    entry_levels,
+    percent_levels,
+    plan_entry,
+    stop_distance,
+)
 from trd.services.outcomes import excursion, resolution
 
 # --- thresholds. Module constants on purpose: a screen with a tuned threshold
@@ -81,6 +88,17 @@ ATR_PERIOD = 14
 BREAK_RATIO = 0.5
 
 MAX_CANDIDATES = 5
+# Green dots (SB-2302): the green_dot entry rule (SB-2301) run over the universe.
+GREEN_DOT = "green_dot"
+MAX_DOTS = 8
+# A day the dot fires on this share of the screened names (or more) is a
+# market-wide flush: everything dipped and bounced together, which is exactly
+# when one dot says least about one name. Display only.
+DOT_FLUSH_SHARE = 0.20
+DOTS_MEASURED_NOTE = (
+    "Measured (SB-2301, 10 years): after a green dot a name did about as well as on "
+    "any day; as an engine rule +0.115R a trade. A screen, not an edge."
+)
 MAX_WATCHING = 5
 
 # Study defaults.
@@ -182,6 +200,43 @@ class SleeveState(BaseModel):
         return max(0, self.slots - self.used)
 
 
+class GreenDot(BaseModel):
+    """A universe name whose green dot fired on the session read (SB-2302)."""
+
+    symbol: str
+    close: Decimal
+    above_200_pct: Decimal
+    reason: str
+    score: float
+    stop_price: Decimal
+    target_price: Decimal
+    quantity: Decimal | None = None  # None = no human sleeve to size from
+    risk: Decimal | None = None
+    earnings_on: date | None = None
+    earnings_in_window: bool = False
+    owner: str | None = None  # set = the owner cannot take it, and why
+
+
+class GreenDots(BaseModel):
+    """Every green dot on one session, strongest first."""
+
+    as_of: date | None = None
+    # True while that session is still trading: the stored bar is the morning
+    # sync's, so a dot can come and go before the close.
+    provisional: bool = False
+    dots: list[GreenDot] = []
+    fired: int = 0  # every dot, before MAX_DOTS and owners
+    screened: int = 0  # names with the bars the rule needs, on as_of
+    hold_sessions: int = 10
+    note: str = DOTS_MEASURED_NOTE
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def flush(self) -> bool:
+        """Dots everywhere at once: a market-wide dip and bounce."""
+        return self.screened >= MIN_BREADTH_NAMES and self.fired >= self.screened * DOT_FLUSH_SHARE
+
+
 class HumanBrief(BaseModel):
     on: date
     state: MarketState
@@ -197,6 +252,7 @@ class HumanBrief(BaseModel):
     hold_sessions: int = 10
     hold_until: date | None = None
     caveats: list[str] = []
+    dots: GreenDots = GreenDots()
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -784,6 +840,118 @@ class HumanBriefService:
             hold_sessions=hold,
             hold_until=hold_until,
             caveats=caveats,
+            dots=self.green_dots(on, loaded=loaded, sleeve=sleeve, owners=owners),
+        )
+
+    def green_dots(
+        self,
+        on: date,
+        now: datetime | None = None,
+        loaded: list[tuple[Instrument, Series]] | None = None,
+        sleeve: SleeveState | None = None,
+        owners: dict[str, str] | None = None,
+    ) -> GreenDots:
+        """The green_dot rule (SB-2301) over the universe on the newest stored
+        session up to `on`, with what one human slot would buy (SB-2302). The
+        same rule object the engine and the backtest run, on the same two series
+        a daily scan hands it: the bars, and the trend without the session
+        being judged."""
+        config = self.engine.config()
+        account = self.engine.account()
+        rule = STRATEGIES[GREEN_DOT]
+        if loaded is None:
+            loaded = [(inst, self._series(inst, on)) for inst in self.engine.universe()]
+        if sleeve is None:
+            sleeve = self._sleeve(on)
+        if owners is None:
+            owners = {}
+            for position, held in self.engine.positions.list_open(account.id):
+                owners[held.symbol] = (
+                    "already in a human slot"
+                    if is_human(position.strategy)
+                    else "held by the engine"
+                )
+            for intent, wanted in self.engine.intents.list_open(account.id):
+                owners.setdefault(wanted.symbol, f"a {intent.side.value} order is in flight")
+        as_of = max((s.bars[-1].date for _, s in loaded if len(s)), default=None)
+        hold = int(config.exit_params.get("max_sessions", 10))
+        if as_of is None:
+            return GreenDots(hold_sessions=hold)
+        hold_until = sessions_ahead(as_of, hold)
+        row = self.engine.humans.get(account.id) if config.is_live else None
+        pct = row.percent_exits() if row is not None else None
+        warmup = rule.warmup_bars(DAILY)
+
+        dots: list[GreenDot] = []
+        screened = 0
+        for instrument, s in loaded:
+            if len(s) < warmup or s.bars[-1].date != as_of or s.break_in_window(len(s) - 1):
+                continue
+            screened += 1
+            signal = rule.evaluate(StrategyContext(bars=s.bars, daily=s.bars[:-1], timeframe=DAILY))
+            if signal is None:
+                continue
+            dot = self._dot(s, signal.reason, signal.score, sleeve, config.exit_params, pct)
+            if dot is None:
+                continue
+            dot.symbol = instrument.symbol
+            dot.owner = owners.get(instrument.symbol)
+            earnings = self.engine.earnings.next_for_instrument(instrument.id, start=as_of)
+            dot.earnings_on = earnings
+            dot.earnings_in_window = earnings is not None and earnings <= hold_until
+            dots.append(dot)
+
+        dots.sort(key=lambda d: (d.owner is not None, -d.score))
+        moment = now or datetime.now()
+        return GreenDots(
+            as_of=as_of,
+            provisional=as_of == moment.date() and moment.time() < session_close(as_of),
+            dots=dots[:MAX_DOTS],
+            fired=len(dots),
+            screened=screened,
+            hold_sessions=hold,
+        )
+
+    def _dot(
+        self,
+        s: Series,
+        reason: str,
+        score: float,
+        sleeve: SleeveState,
+        exit_params: dict[str, float],
+        pct: tuple[Decimal, Decimal] | None,
+    ) -> GreenDot | None:
+        i = len(s) - 1
+        price = s.bars[i].close
+        atr = s.atr[i]
+        sma = s.sma_long[i]
+        if atr is None or atr <= 0 or sma is None:
+            return None
+        stop, target = entry_levels(price, Decimal(str(atr)), exit_params)
+        quantity = risk = None
+        if sleeve.configured and sleeve.size:
+            plan, _ = plan_entry(s.bars, sleeve.size, exit_params, SizingMode.EXPOSURE)
+            if plan is not None:
+                quantity, stop, target = plan.quantity, plan.stop_price, plan.target_price
+        if pct is not None:
+            # The human sleeve's percent exits replace the ATR plan (SB-2189).
+            stop, target = percent_levels(price, *pct)
+        if stop <= 0:
+            return None
+        if quantity is not None:
+            risk = (quantity * (price - stop)).quantize(Decimal("0.01"))
+        above = _dec((float(price) / sma - 1) * 100)
+        assert above is not None
+        return GreenDot(
+            symbol="",
+            close=price,
+            above_200_pct=above,
+            reason=reason,
+            score=score,
+            stop_price=stop.quantize(Decimal("0.01")),
+            target_price=target.quantize(Decimal("0.01")),
+            quantity=quantity,
+            risk=risk,
         )
 
     def _sleeve(self, on: date) -> SleeveState:

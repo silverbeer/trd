@@ -56,7 +56,7 @@ from trd.notify.telegram import LIVE_LABEL
 from trd.services.benchmark import BENCHMARK
 from trd.services.daily_report import DailyReport, EngineDay, ExitEvent, TwinDivergence
 from trd.services.engine import ScanFill, ScanResult
-from trd.services.human_brief import HumanBrief
+from trd.services.human_brief import GreenDots, HumanBrief
 from trd.services.ira_compare import AccountResult, CompareReport, WindowResult
 from trd.services.live_now import LiveNow, NowPosition, Sleeve
 from trd.services.live_report import LivePosition, LiveReport
@@ -2063,6 +2063,8 @@ def human_brief_message(brief: HumanBrief) -> str:
     if brief.excluded:
         lines.append(f"<b>Set aside</b>: {', '.join(_h(x.symbol) for x in brief.excluded)}")
 
+    lines += ["", *green_dot_lines(brief.dots)]
+
     sleeve = brief.sleeve
     lines.append("")
     if not sleeve.configured:
@@ -2079,6 +2081,47 @@ def human_brief_message(brief: HumanBrief) -> str:
         "buy SYM.</i>",
     ]
     return "\n".join(lines)
+
+
+def green_dot_lines(dots: GreenDots) -> list[str]:
+    """The green-dot block (SB-2302): the brief's section and /dots' body."""
+    head = f"🟢 <b>Green dots</b> · {dots.fired} of {dots.screened} names"
+    if dots.as_of is not None:
+        head += f" · {dots.as_of:%a %b %-d}"
+    lines = [head]
+    if dots.provisional:
+        lines.append(
+            "<i>Provisional: today's bar is the morning price — a dot can vanish by the close.</i>"
+        )
+    if dots.flush:
+        lines.append(
+            f"⚠️ Dots on {dots.fired} of {dots.screened} names at once: a market-wide dip and "
+            "bounce. One dot means least on a day like this."
+        )
+    if not dots.dots:
+        lines.append("None fired.")
+    for d in dots.dots:
+        plan = f"stop {d.stop_price:,.2f} · target {d.target_price:,.2f}"
+        if d.risk is not None:
+            plan += f" · risk ${d.risk:,.2f}"
+        owner = f" — <i>{_h(d.owner)}</i>" if d.owner else ""
+        lines.append(
+            f"• <b>{_h(d.symbol)}</b> {d.close:,.2f} · {_brief_pct(d.above_200_pct)} vs 200-day"
+            + owner
+        )
+        if not d.owner:
+            lines.append(f"  {plan}")
+        if d.earnings_in_window and d.earnings_on is not None:
+            lines.append(f"  ⚠️ earnings {d.earnings_on:%a %b %-d}, inside the hold")
+    if dots.fired > len(dots.dots):
+        lines.append(f"<i>+{dots.fired - len(dots.dots)} more, weaker.</i>")
+    lines.append(f"<i>{_h(dots.note)}</i>")
+    return lines
+
+
+def green_dots_message(dots: GreenDots) -> str:
+    """/dots and `trd engine human dots --notify`."""
+    return "\n".join(green_dot_lines(dots))
 
 
 # ------------------------------------------------- /live: right now (SB-2105)

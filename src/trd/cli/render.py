@@ -66,7 +66,7 @@ from trd.services.equity_curve import EquityCurve
 from trd.services.exit_whatif import WhatIfArm, WhatIfResult
 from trd.services.history import HistoryResult
 from trd.services.human import HumanBuy, HumanView
-from trd.services.human_brief import HumanBrief, Paired, StudyReport
+from trd.services.human_brief import GreenDots, HumanBrief, Paired, StudyReport
 from trd.services.laggard import LaggardReport, LagStat
 from trd.services.live_report import LiveReport
 from trd.services.movers import MoverRow
@@ -4843,6 +4843,7 @@ def human_brief_renderables(brief: HumanBrief) -> list[RenderableType]:
     if brief.excluded:
         rows = "\n".join(f"  {escape(x.symbol)} — {escape(x.why)}" for x in brief.excluded)
         out.append(Text.from_markup(f"[bold]Set aside[/bold]\n[dim]{rows}[/dim]"))
+    out.extend(green_dots_renderables(brief.dots))
     notes = [*brief.caveats]
     if brief.short_history:
         notes.append(
@@ -4850,6 +4851,58 @@ def human_brief_renderables(brief: HumanBrief) -> list[RenderableType]:
         )
     if brief.candidates:
         notes.append("To act on one: trd engine human buy SYM (session hours only).")
+    out.append(Text.from_markup("\n".join(f"[dim]· {escape(n)}[/dim]" for n in notes)))
+    return out
+
+
+def green_dots_renderables(dots: GreenDots) -> list[RenderableType]:
+    """The green-dot table (SB-2302): the brief's section and `human dots`."""
+    title = f"🟢 Green dots — {dots.fired} of {dots.screened} names"
+    if dots.as_of is not None:
+        title += f" · {dots.as_of:%a %b %-d}"
+    out: list[RenderableType] = []
+    if dots.dots:
+        table = Table(title=title, title_justify="left")
+        table.add_column("Symbol", style="bold")
+        table.add_column("Close", justify="right")
+        table.add_column("vs 200d", justify="right")
+        table.add_column("Stop", justify="right")
+        table.add_column("Target", justify="right")
+        table.add_column("Risk", justify="right")
+        table.add_column("Earnings")
+        table.add_column("Note")
+        for d in dots.dots:
+            earnings = "—"
+            if d.earnings_on is not None:
+                earnings = f"{d.earnings_on:%b %-d}"
+                if d.earnings_in_window:
+                    earnings = f"[yellow]⚠ {earnings} (in the hold)[/yellow]"
+            table.add_row(
+                d.symbol,
+                fmt_money(d.close),
+                _pct(d.above_200_pct),
+                fmt_money(d.stop_price),
+                fmt_money(d.target_price),
+                fmt_money(d.risk) if d.risk is not None else "—",
+                earnings,
+                f"[dim]{escape(d.owner)}[/dim]" if d.owner else "",
+            )
+        out.append(table)
+    else:
+        out.append(Text.from_markup(f"[bold]{title}[/bold]\n  [dim]None fired.[/dim]"))
+    notes = []
+    if dots.provisional:
+        notes.append(
+            "Provisional: today's bar is the morning price — a dot can vanish by the close."
+        )
+    if dots.flush:
+        notes.append(
+            f"Dots on {dots.fired} of {dots.screened} names at once: a market-wide dip and "
+            "bounce, when one dot means least."
+        )
+    if dots.fired > len(dots.dots):
+        notes.append(f"+{dots.fired - len(dots.dots)} more, weaker.")
+    notes.append(dots.note)
     out.append(Text.from_markup("\n".join(f"[dim]· {escape(n)}[/dim]" for n in notes)))
     return out
 

@@ -588,6 +588,7 @@ The feed above is one-way. `trd bot serve` makes the same bot two-way, so
 /report               per-strategy expectancy
 /engines              which engines this bot drives
 /live                 the live engine now: 🤖 ENGINE vs 🧑 HUMAN (reads live.json)
+/dots                 green dots: dips in an uptrend turning up (reads dots.json)
 /buy AMD              live HUMAN-slot buy (queued; you approve in the broker app)
 /sell AMD             live HUMAN-slot sell (human slots only)
 ```

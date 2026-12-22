@@ -65,6 +65,7 @@ from trd.cli.render import (
     fmt_signed,
     fmt_signed_pct,
     forecast_table,
+    green_dots_renderables,
     history_table,
     human_brief_renderables,
     human_buy_lines,
@@ -134,6 +135,7 @@ from trd.notify.messages import (
     expired_exit_messages,
     fill_alert_message,
     fill_messages,
+    green_dots_message,
     halt_message,
     human_brief_message,
     intent_message,
@@ -5141,6 +5143,64 @@ def engine_human_brief(
         console.print(part)
     if notify and not brief.market_open:
         console.print("[dim]No session stored for this date — nothing sent.[/dim]")
+
+
+@human_app.command("dots")
+def engine_human_dots(
+    date_str: Annotated[
+        str | None,
+        typer.Option("--date", "-d", help="Read up to this session (YYYY-MM-DD). Default: today."),
+    ] = None,
+    notify: Annotated[
+        bool, typer.Option("--notify", help="Send it to the private live alert chat.")
+    ] = False,
+    as_json: JsonOpt = False,
+) -> None:
+    """Green dots now (SB-2302): universe names whose green_dot rule fired on the
+    newest stored session, strongest first, with the stop, target and risk one
+    human slot would get. A name with an owner or an order in flight is listed
+    and marked. During the session the stored bar is the morning sync's, so a
+    dot is PROVISIONAL until the close. Flags a market-wide flush (dots on a
+    fifth of the names at once).
+
+    A screen, never an order. READ-ONLY connection, no network. The live scan
+    publishes --json as dots.json for the bot's /dots. 'trd learn green-dot'.
+    """
+    _use_json(as_json)
+    on = (_parse_date(date_str) or datetime.now()).date()
+    db_path = get_settings().db_path
+    conn = None
+    try:
+        if not db_path.exists():
+            raise TrdError(f"No database at {db_path}. Run 'trd init' first.")
+        conn = connect_read_only(db_path)
+        dots = HumanBriefService(EngineService(conn, YFinanceProvider())).green_dots(on)
+    except TrdError as exc:
+        _fail(exc)
+        return
+    finally:
+        if conn is not None:
+            conn.close()
+
+    message = green_dots_message(dots)
+    sent = False
+    if notify and dots.as_of == on:
+        refused: list[str] = []
+        notifier = alert_notifier_from_env(error=refused.append)
+        if notifier is None:
+            _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
+            return
+        try:
+            notifier.send(message, html=True)
+        except TrdError as exc:
+            _fail(exc)
+            return
+        sent = True
+    if as_json:
+        _emit_json({"message": message, "sent": sent, "dots": dots.model_dump(mode="json")})
+        return
+    for part in green_dots_renderables(dots):
+        console.print(part)
 
 
 @human_app.command("study")
