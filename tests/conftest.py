@@ -4,6 +4,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import duckdb
+import httpx
 import pytest
 
 from trd.db.connection import connect
@@ -264,3 +265,36 @@ def seed_bars(
         )
         price += daily_gain
     PriceRepo(conn).upsert_daily(instrument.id, bars)
+
+
+# ------------------------------------------------------------------ Telegram (SB-2324)
+# trd's messages go out through sb-notify's Telegram sink, over httpx. Tests
+# swap its transport: nothing reaches the network, and a test that does not
+# capture sends gets a transport that fails, so a stray send is visible.
+
+
+def _telegram_never(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"reached the network: {request.url.host}")
+
+
+def capture_telegram(monkeypatch: pytest.MonkeyPatch, sent: list[dict]) -> list[dict]:
+    """Record each Telegram sendMessage payload in `sent`; answer ok."""
+    import json
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    monkeypatch.setattr("trd.notify.telegram._TRANSPORT", httpx.MockTransport(handler))
+    return sent
+
+
+def block_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("trd.notify.telegram._TRANSPORT", httpx.MockTransport(_telegram_never))
+
+
+@pytest.fixture(autouse=True)
+def _no_telegram_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No routing file from the developer's shell, and no real Telegram."""
+    monkeypatch.delenv("TRD_NOTIFY_CONFIG", raising=False)
+    block_telegram(monkeypatch)

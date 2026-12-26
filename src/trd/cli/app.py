@@ -149,7 +149,7 @@ from trd.notify.messages import (
     win_loss_message,
 )
 from trd.notify.privacy import private_terms
-from trd.notify.telegram import LIVE_LABEL, TelegramNotifier
+from trd.notify.telegram import LIVE_LABEL, PRIVATE, TelegramNotifier
 from trd.notify.telegram import from_env as notify_from_env
 from trd.providers import YFinanceProvider
 from trd.providers.quote_cache import quote_cache_from_env
@@ -1275,7 +1275,7 @@ def sunday_prep(
         console.print(f"[dim]Saved to DuckDB + {path}[/dim]")
     if notify:
         refused: list[str] = []
-        notifier = alert_notifier_from_env(error=refused.append)
+        notifier = alert_notifier_from_env(error=refused.append, kind="trd.prep")
         if notifier is None:
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
@@ -2495,17 +2495,17 @@ def _notify_scan(result: ScanResult, label: str | None = None) -> None:
     (SB-1382) the person's one message per order is the approval request
     `outbox ack --notify` sends minutes later; "waiting for the outbox" before it
     is the same order twice. Set it when the outbox is drained by hand."""
-    _send(scan_messages(result, label))
+    _send(scan_messages(result, label), kind="trd.scan")
     if os.environ.get(LIVE_INTENT_ALERTS_ENV, "").strip() == "1":
-        _send(scan_alert_messages(result, label), alert=True)
+        _send(scan_alert_messages(result, label), alert=True, kind="trd.scan_alert")
     if result.auto_halt:
-        _send([halt_message(result.auto_halt, label)], alert=True)
+        _send([halt_message(result.auto_halt, label)], alert=True, kind="trd.halt")
     cash_alert = cash_alert_message(result, label)
     if cash_alert:
-        _send([cash_alert], alert=True)
+        _send([cash_alert], alert=True, kind="trd.cash_blocked")
     expired = expired_exit_messages(result, label)
     if expired:
-        _send(expired, alert=True)
+        _send(expired, alert=True, kind="trd.exit_expired")
 
 
 def _notify_streaks(service: EngineService, label: str | None) -> None:
@@ -2524,11 +2524,13 @@ def _notify_streaks(service: EngineService, label: str | None) -> None:
     path = get_settings().db_path.parent / STREAK_STATE_FILENAME
     before = load_streak_state(path)
     moments = streak_moments(before, record) if before is not None else []
-    if not moments or _send([streak_message(moments, label)], alert=True):
+    if not moments or _send([streak_message(moments, label)], alert=True, kind="trd.streak"):
         save_streak_state(path, streak_state_of(record))
 
 
-def _send(messages: list[str], alert: bool = False, live: bool = False) -> bool:
+def _send(
+    messages: list[str], alert: bool = False, live: bool = False, kind: str = "trd.engine"
+) -> bool:
     """Deliver to the channel, or with `alert` to the live alert chat. Missing
     configuration and delivery failures are warnings, never errors: whatever the
     message reports has already been recorded.
@@ -2552,7 +2554,11 @@ def _send(messages: list[str], alert: bool = False, live: bool = False) -> bool:
         refused.append(text)
         err_console.print(f"[red]error:[/red] {text}")
 
-    notifier = alert_notifier_from_env(warn=warn, error=error) if alert else notify_from_env()
+    notifier = (
+        alert_notifier_from_env(warn=warn, error=error, kind=kind)
+        if alert
+        else notify_from_env(kind=kind)
+    )
     if notifier is None:
         if refused:
             return False  # already said why, and it is not a missing token
@@ -2683,7 +2689,13 @@ def engine_apply_queue(
         # question one person asked. In a private chat the chat id *is* the
         # user id, so the queued command already carries the address.
         try:
-            TelegramNotifier(token, str(result.command.user_id)).send(
+            TelegramNotifier(
+                token,
+                str(result.command.user_id),
+                audience=PRIVATE,
+                kind="trd.reply",
+                routed=False,
+            ).send(
                 f"[{label}] {'✅' if result.ok else '⏳' if result.deferred else '⚠️'} "
                 f"{result.message}"
             )
@@ -3205,7 +3217,7 @@ def engine_daily_report(
     if not report.market_open:
         console.print("[dim]No session stored for this date — nothing sent.[/dim]")
         return
-    notifier = notify_from_env()
+    notifier = notify_from_env(kind="trd.daily_report")
     if notifier is None:
         err_console.print(
             "[yellow]warning:[/yellow] --notify set but TELEGRAM_BOT_TOKEN / "
@@ -3325,7 +3337,7 @@ def engine_live_report(
     sent = False
     if notify and report.market_open:
         refused: list[str] = []
-        notifier = alert_notifier_from_env(error=refused.append)
+        notifier = alert_notifier_from_env(error=refused.append, kind="trd.live_report")
         if notifier is None:
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
@@ -3585,7 +3597,7 @@ def engine_watchdog(
             console.print("[dim]Outside market hours — no scan is expected.[/dim]")
 
     if notify and message is not None:
-        notifier = notify_from_env()
+        notifier = notify_from_env(kind="trd.watchdog")
         if notifier is None:
             err_console.print(
                 "[yellow]warning:[/yellow] --notify set but TELEGRAM_BOT_TOKEN / "
@@ -3799,7 +3811,7 @@ def _notify_review(result: ReviewResult, packs: list[EnginePack], judged: Any, o
     if not any(pack.day.last_session == on for pack in packs):
         console.print("[dim]No session stored for this date — nothing sent.[/dim]")
         return
-    notifier = notify_from_env()
+    notifier = notify_from_env(kind="trd.review")
     if notifier is None:
         err_console.print(
             "[yellow]warning:[/yellow] --notify set but TELEGRAM_BOT_TOKEN / "
@@ -4361,11 +4373,11 @@ def engine_fills(
             console.print(renderable)
     if notify:
         label = label_from_env(live=True)
-        _send(fill_messages(result, label), live=True)
+        _send(fill_messages(result, label), live=True, kind="trd.fill")
         alert = fill_alert_message(result, label)
-        _send([alert] if alert else [], alert=True)
+        _send([alert] if alert else [], alert=True, kind="trd.fill_alert")
         if result.auto_halt:
-            _send([halt_message(result.auto_halt, label)], alert=True)
+            _send([halt_message(result.auto_halt, label)], alert=True, kind="trd.halt")
         try:
             _notify_streaks(_engine_service_ro(), label)
         except TrdError as exc:
@@ -4485,12 +4497,18 @@ def engine_outbox_ack(
     # Sent before the answer is printed, so the answer can say whether the person
     # was actually told — the runner logs it (SB-1735).
     if notify and approval_id and ack.changed:
-        ack.notified = _send([approval_message(ack, label_from_env(live=True))], alert=True)
+        ack.notified = _send(
+            [approval_message(ack, label_from_env(live=True))], alert=True, kind="trd.approval"
+        )
     # A rejected SELL leaves the position held. A manual close is never re-issued
     # by a scan, so without this nobody would learn it failed (SB-1741). The alert
     # chat only — a refused order is a call to act, never for the channel.
     if notify and error and ack.changed and ack.intent.side == Side.SELL:
-        ack.notified = _send([rejected_exit_message(ack, label_from_env(live=True))], alert=True)
+        ack.notified = _send(
+            [rejected_exit_message(ack, label_from_env(live=True))],
+            alert=True,
+            kind="trd.rejected",
+        )
     if as_json:
         _emit_json(ack)
     else:
@@ -4553,7 +4571,11 @@ def engine_nudge(
     if notify and result.due:
         label = label_from_env(live=True)
         for nudge in result.due:
-            if _send([exit_waiting_message(nudge.waiting, nudge.minutes, label)], alert=True):
+            if _send(
+                [exit_waiting_message(nudge.waiting, nudge.minutes, label)],
+                alert=True,
+                kind="trd.exit_nudge",
+            ):
                 state[nudge.waiting.intent_id] = now
                 result.sent.append(nudge.waiting.intent_id)
         save_nudge_state(state_path, state, {w.intent_id for w in waiting})
@@ -5126,7 +5148,7 @@ def engine_human_brief(
     sent = False
     if notify and brief.market_open:
         refused: list[str] = []
-        notifier = alert_notifier_from_env(error=refused.append)
+        notifier = alert_notifier_from_env(error=refused.append, kind="trd.human_brief")
         if notifier is None:
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
@@ -5186,7 +5208,7 @@ def engine_human_dots(
     sent = False
     if notify and dots.as_of == on:
         refused: list[str] = []
-        notifier = alert_notifier_from_env(error=refused.append)
+        notifier = alert_notifier_from_env(error=refused.append, kind="trd.dots")
         if notifier is None:
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
@@ -5399,7 +5421,11 @@ def engine_human_buy(
     finally:
         service.conn.close()
     if notify:
-        _send([intent_message(result.intent, label_from_env(live=True))], alert=True)
+        _send(
+            [intent_message(result.intent, label_from_env(live=True))],
+            alert=True,
+            kind="trd.intent",
+        )
     if as_json:
         _emit_json(result)
         return
@@ -5606,9 +5632,13 @@ def engine_close(
         service.conn.close()
     if notify:
         if result.fill is not None:
-            _send([close_message(result.fill, label_from_env(config.exit_params))])
+            _send([close_message(result.fill, label_from_env(config.exit_params))], kind="trd.fill")
         if result.intent is not None:
-            _send([intent_message(result.intent, label_from_env(live=True))], alert=True)
+            _send(
+                [intent_message(result.intent, label_from_env(live=True))],
+                alert=True,
+                kind="trd.intent",
+            )
     if as_json:
         _emit_json(result)
         return
@@ -6193,7 +6223,7 @@ def alloc_report(
     text = alloc_report_message(report)
     if notify:
         refused: list[str] = []
-        notifier = alert_notifier_from_env(error=refused.append)
+        notifier = alert_notifier_from_env(error=refused.append, kind="trd.alloc_report")
         if notifier is None:
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
@@ -6290,7 +6320,7 @@ def alloc_compare(
     text = ira_compare_message(report)
     if notify:
         refused: list[str] = []
-        notifier = alert_notifier_from_env(error=refused.append)
+        notifier = alert_notifier_from_env(error=refused.append, kind="trd.alloc_compare")
         if notifier is None:
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return

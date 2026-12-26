@@ -19,6 +19,7 @@ import pytest
 from typer.testing import CliRunner
 
 import trd.cli.app as cli
+from tests.conftest import capture_telegram
 from trd.cli.app import app
 from trd.config import get_settings
 from trd.db.connection import connect
@@ -75,20 +76,7 @@ def _no_telegram(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         monkeypatch.delenv(name, raising=False)
     sent: list[dict] = []
 
-    class _Response:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    def fake_urlopen(request, timeout):
-        sent.append(json.loads(request.data))
-        return _Response()
-
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", fake_urlopen)
+    capture_telegram(monkeypatch, sent)
     return sent
 
 
@@ -495,7 +483,9 @@ def test_a_scan_sends_its_intents_only_when_asked(monkeypatch: pytest.MonkeyPatc
     """The runner's approval request is the one message per order; the scan's
     'waiting for the outbox' is opt-in, for an outbox drained by hand."""
     sent: list[tuple[list[str], bool]] = []
-    monkeypatch.setattr(cli, "_send", lambda messages, alert=False: sent.append((messages, alert)))
+    monkeypatch.setattr(
+        cli, "_send", lambda messages, alert=False, kind="": sent.append((messages, alert))
+    )
     result = ScanResult(run_id=1, at=NOW, paper=True, scanned=1, intents=[_row()])
 
     monkeypatch.delenv("TRD_LIVE_INTENT_ALERTS", raising=False)

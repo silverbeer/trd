@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 
+from tests.conftest import block_telegram, capture_telegram
 from trd.cli.render import sunday_prep_markdown
 from trd.models import DailyBar, EarningsDate
 from trd.services.sunday_prep import SundayPrepService
@@ -316,7 +317,6 @@ def test_telegram_message_with_no_data() -> None:
 def test_cli_notify_sends_to_the_private_chat(
     cli_env, prep_provider, monkeypatch, no_private_terms
 ) -> None:
-    import json
 
     from typer.testing import CliRunner
 
@@ -330,20 +330,7 @@ def test_cli_notify_sends_to_the_private_chat(
     monkeypatch.setenv("TRD_BOT_ALLOWED_USER_IDS", "4242")
     sent: list[dict] = []
 
-    class _Response:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def fake(req, timeout):
-        sent.append(json.loads(req.data))
-        return _Response()
-
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", fake)
+    capture_telegram(monkeypatch, sent)
     result = CliRunner().invoke(app, ["sunday-prep", "--date", "2026-06-14", "--notify"])
     assert result.exit_code == 0, result.output
     assert len(sent) == 1 and sent[0]["chat_id"] == "4242"  # never the channel
@@ -365,6 +352,6 @@ def test_cli_notify_refuses_without_a_private_chat(cli_env, prep_provider, monke
     def never(*_a, **_k):
         raise AssertionError("reached the network")
 
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", never)
+    block_telegram(monkeypatch)
     result = CliRunner().invoke(app, ["sunday-prep", "--date", "2026-06-14", "--notify"])
     assert result.exit_code != 0

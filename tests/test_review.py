@@ -553,7 +553,7 @@ def test_cli_notify_sends_nothing_on_a_date_with_no_session(
         def send(self, text: str) -> None:
             sent.append(text)
 
-    monkeypatch.setattr(cli, "notify_from_env", lambda: Spy())
+    monkeypatch.setattr(cli, "notify_from_env", lambda **_: Spy())
     holiday = (ON + timedelta(days=200)).isoformat()  # no bar anywhere near it
     result = runner.invoke(
         app, ["engine", "review", "--engines", f"swing={home}", "--date", holiday, "--notify"]
@@ -575,7 +575,7 @@ def test_cli_notify_sends_the_review_when_the_session_traded(
         def send(self, text: str) -> None:
             sent.append(text)
 
-    monkeypatch.setattr(cli, "notify_from_env", lambda: Spy())
+    monkeypatch.setattr(cli, "notify_from_env", lambda **_: Spy())
     # The session that "traded" is the last bar the fixture stored, not ON: the
     # market_open rule is "some engine has a bar for this date", same as the report.
     traded = make_bars(uptrend())[-1].date.isoformat()

@@ -131,7 +131,7 @@ def _home(tmp_path, monkeypatch):
 def sent(monkeypatch):
     messages: list[str] = []
 
-    def fake_send(batch, alert=False, live=False):
+    def fake_send(batch, alert=False, live=False, kind=""):
         assert alert
         messages.extend(batch)
         return True
@@ -164,7 +164,9 @@ def test_failed_send_is_retried(engine, conn, monkeypatch):
     cli._notify_streaks(engine, "live")
     _wins(engine, conn, 5, MONDAY)
     tries: list[str] = []
-    monkeypatch.setattr(cli, "_send", lambda b, alert=False, live=False: tries.extend(b) or False)
+    monkeypatch.setattr(
+        cli, "_send", lambda b, alert=False, live=False, kind="": tries.extend(b) or False
+    )
     cli._notify_streaks(engine, "live")
     cli._notify_streaks(engine, "live")
     assert len(tries) == 2  # not delivered, so the state did not move on

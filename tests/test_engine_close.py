@@ -763,7 +763,7 @@ def test_cli_close_releases_the_database_before_telegram(
         opened.append(EngineService(connect(get_settings().db_path), cli_env))
         return opened[-1]
 
-    def send(messages, alert=False):
+    def send(messages, alert=False, kind=""):
         # The writer lock a scan waits on must already be free.
         with pytest.raises(duckdb.ConnectionException):
             opened[-1].conn.execute("SELECT 1")

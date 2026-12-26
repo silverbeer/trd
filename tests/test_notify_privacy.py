@@ -16,7 +16,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from tests.conftest import FakeProvider
+from tests.conftest import FakeProvider, capture_telegram
 from trd.errors import NotifyError
 from trd.models import AccountType, DailyBar, Side
 from trd.models.alloc import CASH, AllocTarget, CashFlowKind, CashYield
@@ -259,26 +259,12 @@ def test_a_firm_name_is_redacted_and_the_message_still_goes(monkeypatch) -> None
 
 
 def test_the_notifier_sends_a_redacted_firm_name(monkeypatch) -> None:
-    import json as _json
 
     from trd.notify.telegram import TelegramNotifier
 
     monkeypatch.setenv("TRD_PRIVATE_TERMS", "/nonexistent")
     sent: list[dict] = []
 
-    class _R:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def fake(req, timeout):
-        sent.append(_json.loads(req.data))
-        return _R()
-
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", fake)
+    capture_telegram(monkeypatch, sent)
     TelegramNotifier("t", "1").send("review: Fidelity funds lagged")
     assert sent and "Fidelity" not in sent[0]["text"]
