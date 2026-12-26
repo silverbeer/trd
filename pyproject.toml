@@ -15,6 +15,9 @@ dependencies = [
     "duckdb==1.5.3",
     "yfinance>=0.2.54",
     "lxml>=6.1.1",
+    # Not on PyPI: the release tarball of a git tag. A tarball, not git+, because
+    # the image installs with pip and has no git.
+    "sb-notify @ https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.5.0.tar.gz",
 ]
 
 # The judgement half of the decision review, and the only part of trd that talks
@@ -69,3 +72,6 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.hatch.metadata]
+allow-direct-references = true

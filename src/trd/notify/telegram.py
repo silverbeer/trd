@@ -1,66 +1,131 @@
-import json
+"""trd's outbound messages, sent through sb-notify (SB-2324).
+
+trd writes every message itself (plain text, or Telegram HTML for the few built
+to escape every piece of data they carry) and hands it to sb-notify whole, as a
+pre-rendered message: sb-notify owns the platforms, trd owns the words.
+
+Two ways out, decided per send:
+
+- DIRECT (the default): the message goes to this notifier's Telegram chat
+  through sb-notify's Telegram sink, with trd's own bot token. Exactly the
+  chats and words trd always used.
+- ROUTED: with ``TRD_NOTIFY_CONFIG`` naming an sb-notify routing file, the
+  message is an sb-notify event — ``source`` "trd", a ``kind`` per message type
+  (``trd.fill``, ``trd.live_report``, ...), tag ``audience`` = ``channel`` (the
+  public feed) or ``private`` (the alert chat: calls to action on real money) —
+  and that file's routes pick the destinations: Telegram, Slack, both. A
+  private message must never be routed to a shared channel; the example config
+  in deploy/notify.example.toml shows the split.
+
+Either way the privacy guard runs first, in trd, before anything leaves.
+"""
+
 import os
-import urllib.error
-import urllib.request
 from collections.abc import Callable
+
+import httpx
+from sb_notify import Event, MessageFormat, NotifyStatus, notify
+from sb_notify.markup import to_text
+from sb_notify.sinks.base import DeliveryError, NotificationConfigError
+from sb_notify.sinks.telegram import TelegramSink
 
 from trd.errors import NotifyError
 from trd.notify.privacy import guard, redact_firms
 
-API_ROOT = "https://api.telegram.org"
-TIMEOUT_SECONDS = 10
+CONFIG_ENV = "TRD_NOTIFY_CONFIG"
+SOURCE = "trd"
+CHANNEL = "channel"
+PRIVATE = "private"
+DEFAULT_KIND = "trd.message"
+TITLE_MAX = 120
 
 # What a live engine calls itself when nothing else is configured. Real money
 # reads differently from paper at a glance, and the label is the first thing read.
 LIVE_LABEL = "💵 live"
 
+# Tests swap this for an httpx.MockTransport: nothing here reaches the network.
+_TRANSPORT: httpx.BaseTransport | None = None
+
+
+def title_of(text: str, html: bool = False) -> str:
+    """A message's first non-empty line, as plain text: the event's title (an
+    email subject, a digest line, a log)."""
+    plain = to_text(text) if html else text
+    for line in plain.splitlines():
+        line = " ".join(line.split())
+        if line:
+            return line if len(line) <= TITLE_MAX else line[: TITLE_MAX - 1] + "…"
+    return "trd"
+
 
 class TelegramNotifier:
-    """Posts to a Telegram chat or channel via the Bot API.
+    """Sends trd's messages through sb-notify (see the module docstring).
 
-    stdlib urllib on purpose — one POST of a few hundred bytes does not justify
-    adding an HTTP dependency to a local-first tracker.
+    `audience` tags the message for routing (CHANNEL or PRIVATE); `kind` is
+    the default message type, overridable per send. `routed=False` always
+    sends direct — a bot reply to whoever typed a command goes back to them,
+    whatever a routing file says.
     """
 
-    def __init__(self, token: str, chat_id: str, api_root: str = API_ROOT) -> None:
+    def __init__(
+        self,
+        token: str,
+        chat_id: str,
+        *,
+        audience: str = CHANNEL,
+        kind: str = DEFAULT_KIND,
+        routed: bool = True,
+        env: dict[str, str] | None = None,
+    ) -> None:
         self.token = token
         self.chat_id = chat_id
-        self.api_root = api_root
+        self.audience = audience
+        self.kind = kind
+        source = env if env is not None else dict(os.environ)
+        self.config = source.get(CONFIG_ENV, "").strip() if routed else ""
 
-    @property
-    def url(self) -> str:
-        return f"{self.api_root}/bot{self.token}/sendMessage"
-
-    def send(self, text: str, html: bool = False) -> None:
-        # No parse_mode by default: signal reasons carry %, em-dashes and
-        # parentheses, and Telegram's legacy Markdown rejects the whole message on
-        # an unmatched character. A dropped alert is worse than a missing bold.
-        # `html` is for a message built to escape every piece of data it carries
-        # (the live report); nothing else opts in.
+    def send(self, text: str, html: bool = False, kind: str | None = None) -> None:
+        # Plain text by default: signal reasons carry %, em-dashes and
+        # parentheses, and markup would reject the whole message on one
+        # unmatched character. A dropped alert is worse than a missing bold.
+        # `html` is for a message built to escape every piece of data it carries.
         # Every message passes here, so this is where one that would say where
         # money is held is refused (SB-1421) — before anything leaves the machine.
         text = redact_firms(text)
         guard(text)
-        body: dict[str, object] = {
-            "chat_id": self.chat_id,
-            "text": text,
-            "disable_web_page_preview": True,
-        }
-        if html:
-            body["parse_mode"] = "HTML"
-        payload = json.dumps(body).encode()
-        request = urllib.request.Request(
-            self.url, data=payload, headers={"Content-Type": "application/json"}
+        event = Event(
+            source=SOURCE,
+            title=title_of(text, html),
+            kind=kind or self.kind,
+            message=text,
+            message_format=MessageFormat.HTML if html else MessageFormat.TEXT,
+            tags={"audience": self.audience},
         )
+        if self.config:
+            self._route(event)
+        else:
+            self._direct(event)
+
+    def _direct(self, event: Event) -> None:
+        sink = TelegramSink(transport=_TRANSPORT, token=self.token)
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-                if response.status >= 300:
-                    raise NotifyError(f"Telegram returned HTTP {response.status}.")
-        except urllib.error.HTTPError as exc:
-            # The token is in the URL — never let it reach a log line.
-            raise NotifyError(f"Telegram rejected the message (HTTP {exc.code}).") from None
-        except urllib.error.URLError as exc:
-            raise NotifyError(f"Could not reach Telegram: {exc.reason}") from None
+            sink.send_event(self.chat_id, event)
+        except (DeliveryError, NotificationConfigError) as exc:
+            # sb-notify's errors name the platform and HTTP status, never the
+            # URL — the token is in it.
+            raise NotifyError(f"Telegram rejected the message ({exc}).") from None
+
+    def _route(self, event: Event) -> None:
+        result = notify(event, config=self.config, dedupe=False)
+        if result.status in (NotifyStatus.DELIVERED, NotifyStatus.HELD, NotifyStatus.SUPPRESSED):
+            return
+        if result.status is NotifyStatus.UNROUTED:
+            raise NotifyError(
+                f"no route in {CONFIG_ENV} for kind {event.kind} "
+                f"(audience {self.audience}): nothing sent."
+            )
+        failures = "; ".join(o.error or o.sink for o in result.outcomes if not o.delivered)
+        raise NotifyError(f"sb-notify could not send: {result.error or failures}")
 
 
 def label_from_env(
@@ -88,7 +153,9 @@ def label_from_env(
     return "day" if (exit_params or {}).get("flat_at_minute", 0) > 0 else "swing"
 
 
-def from_env(env: dict[str, str] | None = None) -> TelegramNotifier | None:
+def from_env(
+    env: dict[str, str] | None = None, kind: str = DEFAULT_KIND
+) -> TelegramNotifier | None:
     """Build a notifier from TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.
 
     Returns None when unconfigured, so notification stays opt-in and a missing
@@ -99,7 +166,7 @@ def from_env(env: dict[str, str] | None = None) -> TelegramNotifier | None:
     chat_id = source.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         return None
-    return TelegramNotifier(token, chat_id)
+    return TelegramNotifier(token, chat_id, audience=CHANNEL, kind=kind, env=source)
 
 
 # Why a live call to action was not sent. A message asking someone to approve a
@@ -116,6 +183,7 @@ def alert_notifier_from_env(
     warn: Callable[[str], None] | None = None,
     channel_fallback: bool = False,
     error: Callable[[str], None] | None = None,
+    kind: str = DEFAULT_KIND,
 ) -> TelegramNotifier | None:
     """A notifier for the live engine's ALERT chat: the messages that need a
     person to act — approve an order, look at a rejection, a halt.
@@ -149,4 +217,4 @@ def alert_notifier_from_env(
                 "TRD_LIVE_ALERT_CHAT_ID and TRD_BOT_ALLOWED_USER_IDS are not set — live "
                 "alerts go to TELEGRAM_CHAT_ID, the channel."
             )
-    return TelegramNotifier(token, chat_id)
+    return TelegramNotifier(token, chat_id, audience=PRIVATE, kind=kind, env=source)

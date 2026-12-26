@@ -1,0 +1,48 @@
+# sb-notify routing for trd (SB-2324). Point TRD_NOTIFY_CONFIG at a copy of this
+# file and trd's messages are routed by it; leave TRD_NOTIFY_CONFIG unset and they
+# go straight to Telegram, to the same chats as before (no file needed).
+#
+# Every trd message is an sb-notify event with:
+#   source = "trd"
+#   kind   = trd.fill, trd.intent, trd.approval, trd.exit_nudge, trd.halt,
+#            trd.live_report, trd.daily_report, trd.human_brief, trd.dots,
+#            trd.review, trd.prep, trd.alloc_report, trd.alloc_compare,
+#            trd.watchdog, trd.scan, trd.scan_alert, ... (see the call sites)
+#   tags   = { audience = "channel" }  the public feed (TELEGRAM_CHAT_ID)
+#            { audience = "private" }  the alert chat: calls to action on real money
+#   message = trd's finished text (or Telegram HTML), sent as written
+#
+# A PRIVATE message must never be routed to a shared channel. The privacy guard
+# still runs in trd before sb-notify sees anything.
+#
+# Destinations are environment variable NAMES, never values. Both Telegram sinks
+# use TELEGRAM_BOT_TOKEN. Unlike direct mode, routed mode does not fall back to
+# the first TRD_BOT_ALLOWED_USER_IDS id: set TRD_LIVE_ALERT_CHAT_ID.
+
+[sinks.telegram-channel]
+type = "telegram"
+destination_env = "TELEGRAM_CHAT_ID"
+
+[sinks.telegram-private]
+type = "telegram"
+destination_env = "TRD_LIVE_ALERT_CHAT_ID"
+
+# Example, off: Sunday prep to Slack as well as Telegram.
+# [sinks.slack-markets]
+# type = "slack"
+# destination_env = "SB_NOTIFY_SLACK_MARKETS_WEBHOOK"
+#
+# [[routes]]
+# match = { kind = ["trd.prep"] }
+# sinks = ["slack-markets"]
+# continue = true                 # ...and still to Telegram below
+
+[[routes]]
+match = { tags = { audience = "private" } }
+sinks = ["telegram-private"]
+# A call to action on real money is never held for quiet hours.
+quiet_hours = false
+
+[[routes]]
+match = { tags = { audience = "channel" } }
+sinks = ["telegram-channel"]

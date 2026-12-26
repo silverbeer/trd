@@ -17,6 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 import trd.cli.app as cli
+from tests.conftest import capture_telegram
 from trd.cli.app import app
 from trd.config import get_settings
 from trd.db.connection import connect
@@ -65,20 +66,7 @@ def _sent(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         monkeypatch.delenv(name, raising=False)
     sent: list[dict] = []
 
-    class _Response:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    def fake_urlopen(request, timeout):
-        sent.append(json.loads(request.data))
-        return _Response()
-
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", fake_urlopen)
+    capture_telegram(monkeypatch, sent)
     return sent
 
 

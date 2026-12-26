@@ -1,13 +1,19 @@
 import json
 from datetime import datetime
 from decimal import Decimal
-from email.message import Message
 
+import httpx
 import pytest
 
+from tests.conftest import capture_telegram
 from trd.errors import NotifyError
 from trd.notify import close_message, open_message, scan_messages
-from trd.notify.telegram import TelegramNotifier, from_env, label_from_env
+from trd.notify.telegram import (
+    TelegramNotifier,
+    alert_notifier_from_env,
+    from_env,
+    label_from_env,
+)
 from trd.services.engine import ScanFill, ScanResult, ScanSignal, scan_events
 
 
@@ -259,56 +265,127 @@ def test_from_env_builds_a_notifier_when_both_are_set():
 
 
 def test_send_posts_json_to_the_bot_api(monkeypatch):
-    """No network: the urlopen call is captured and inspected."""
-    captured = {}
+    """No network: the sb-notify Telegram sink's request is captured (SB-2324)."""
+    sent: list[dict] = []
+    urls: list[str] = []
 
-    class FakeResponse:
-        status = 200
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
 
-        def __enter__(self):
-            return self
+    monkeypatch.setattr("trd.notify.telegram._TRANSPORT", httpx.MockTransport(handler))
+    TelegramNotifier("tok", "-100").send("hello 50% (x) — ok")
 
-        def __exit__(self, *args):
-            return False
+    assert urls == ["https://api.telegram.org/bottok/sendMessage"]
+    assert sent[0]["chat_id"] == "-100"
+    assert sent[0]["text"] == "hello 50% (x) — ok"
+    assert "parse_mode" not in sent[0]  # plain text — reasons contain % and —
+    assert sent[0]["disable_web_page_preview"] is True
 
-    def fake_urlopen(request, timeout=None):
-        captured["url"] = request.full_url
-        captured["body"] = json.loads(request.data)
-        captured["timeout"] = timeout
-        return FakeResponse()
 
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", fake_urlopen)
-    TelegramNotifier("tok", "-100").send("hello")
-
-    assert captured["url"] == "https://api.telegram.org/bottok/sendMessage"
-    assert captured["body"]["chat_id"] == "-100"
-    assert captured["body"]["text"] == "hello"
-    assert "parse_mode" not in captured["body"]  # plain text — reasons contain % and —
-    assert captured["timeout"] == 10
+def test_html_send_uses_telegram_html(monkeypatch):
+    sent = capture_telegram(monkeypatch, [])
+    TelegramNotifier("tok", "-100").send("<b>LIVE</b> worth $1", html=True)
+    assert sent[0]["parse_mode"] == "HTML"
+    assert sent[0]["text"] == "<b>LIVE</b> worth $1"
 
 
 def test_network_failure_raises_notify_error(monkeypatch):
-    import urllib.error
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route to host")
 
-    def boom(request, timeout=None):
-        raise urllib.error.URLError("no route to host")
-
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", boom)
-    with pytest.raises(NotifyError, match="Could not reach Telegram"):
+    monkeypatch.setattr("trd.notify.telegram._TRANSPORT", httpx.MockTransport(boom))
+    with pytest.raises(NotifyError, match="Telegram rejected the message"):
         TelegramNotifier("tok", "-100").send("hello")
 
 
 def test_http_error_never_leaks_the_token(monkeypatch):
-    import urllib.error
-
-    def boom(request, timeout=None):
-        raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", Message(), None)
-
-    monkeypatch.setattr("trd.notify.telegram.urllib.request.urlopen", boom)
+    monkeypatch.setattr(
+        "trd.notify.telegram._TRANSPORT",
+        httpx.MockTransport(lambda request: httpx.Response(401, json={"ok": False})),
+    )
     with pytest.raises(NotifyError) as exc:
         TelegramNotifier("supersecrettoken", "-100").send("hello")
     assert "supersecrettoken" not in str(exc.value)
     assert "401" in str(exc.value)
+
+
+def test_routed_send_hands_sb_notify_an_event(monkeypatch):
+    """TRD_NOTIFY_CONFIG set: an sb-notify event, routed by kind and audience."""
+    from sb_notify import NotifyResult, NotifyStatus
+
+    seen = {}
+
+    def fake_notify(event, config, dedupe):
+        seen.update(event=event, config=config, dedupe=dedupe)
+        return NotifyResult(NotifyStatus.DELIVERED)
+
+    monkeypatch.setattr("trd.notify.telegram.notify", fake_notify)
+    env = {
+        "TELEGRAM_BOT_TOKEN": "tok",
+        "TRD_LIVE_ALERT_CHAT_ID": "42",
+        "TRD_NOTIFY_CONFIG": "/etc/trd/notify.toml",
+    }
+    notifier = alert_notifier_from_env(env=env, kind="trd.approval")
+    assert notifier is not None
+    notifier.send("<b>Approve</b> NFLX", html=True)
+
+    event = seen["event"]
+    assert seen["config"] == "/etc/trd/notify.toml" and seen["dedupe"] is False
+    assert (event.source, event.kind, event.title) == ("trd", "trd.approval", "Approve NFLX")
+    assert dict(event.tags) == {"audience": "private"}
+    assert event.message == "<b>Approve</b> NFLX" and event.message_format == "html"
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        ("unrouted", "no route in TRD_NOTIFY_CONFIG for kind trd.message"),
+        ("failed", "sb-notify could not send: telegram send failed"),
+    ],
+)
+def test_routed_send_that_delivers_nothing_raises(monkeypatch, status, error):
+    from sb_notify import NotifyResult, NotifyStatus, SinkOutcome
+
+    outcome = SinkOutcome("tg", "telegram", False, 1, error="telegram send failed: HTTP 500")
+    result = NotifyResult(NotifyStatus(status), (outcome,) if status == "failed" else ())
+    monkeypatch.setattr("trd.notify.telegram.notify", lambda *a, **k: result)
+    env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-1", "TRD_NOTIFY_CONFIG": "x.toml"}
+    with pytest.raises(NotifyError, match=error):
+        notifier = from_env(env)
+        assert notifier is not None
+        notifier.send("hello")
+
+
+@pytest.mark.parametrize("status", ["held", "suppressed"])
+def test_routed_held_or_suppressed_is_not_an_error(monkeypatch, status):
+    from sb_notify import NotifyResult, NotifyStatus
+
+    monkeypatch.setattr(
+        "trd.notify.telegram.notify", lambda *a, **k: NotifyResult(NotifyStatus(status))
+    )
+    env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "-1", "TRD_NOTIFY_CONFIG": "x.toml"}
+    notifier = from_env(env)
+    assert notifier is not None
+    notifier.send("hello")
+
+
+def test_a_reply_is_never_routed(monkeypatch):
+    """A bot reply goes back to whoever typed, whatever the routing file says."""
+    monkeypatch.setattr("trd.notify.telegram.notify", lambda *a, **k: pytest.fail("routed"))
+    monkeypatch.setenv("TRD_NOTIFY_CONFIG", "x.toml")
+    sent = capture_telegram(monkeypatch, [])
+    TelegramNotifier("tok", "7", audience="private", kind="trd.reply", routed=False).send("ok")
+    assert sent[0]["chat_id"] == "7"
+
+
+def test_title_is_the_first_plain_line():
+    from trd.notify.telegram import title_of
+
+    assert title_of("\n  <b>LIVE</b>  worth\nmore", html=True) == "LIVE worth"
+    assert title_of("x" * 300).endswith("…") and len(title_of("x" * 300)) == 120
+    assert title_of("   ") == "trd"
 
 
 def test_a_multi_day_hold_shows_both_dates():
@@ -341,3 +418,22 @@ def test_a_fill_with_no_timestamps_still_shows_its_prices():
     assert "Entry: 326.56" in text
     assert "Exit: 300.00" in text
     assert "Held" not in text
+
+
+def test_the_example_routing_file_keeps_private_messages_private():
+    """deploy/notify.example.toml: private to the alert chat only, the rest to
+    the channel. A shared channel receiving a call to action on real money is
+    the failure this guards."""
+    from pathlib import Path
+
+    from sb_notify import Event, load_config
+
+    config = load_config(Path(__file__).parents[1] / "deploy" / "notify.example.toml")
+
+    def sinks(audience: str, kind: str = "trd.approval") -> tuple[str, ...]:
+        tags = {"audience": audience}
+        return config.resolve(Event(source="trd", title="t", kind=kind, tags=tags))
+
+    assert sinks("private") == ("telegram-private",)
+    assert sinks("private", "trd.prep") == ("telegram-private",)
+    assert sinks("channel", "trd.fill") == ("telegram-channel",)
