@@ -265,6 +265,35 @@ def _green_dot(ctx: StrategyContext) -> tuple[float, float, float, float, float]
     return price, sma200, fast, slow, slow_prev
 
 
+# A NEAR DOT (SB-2329): the green dot's setup, one cross short of firing — the
+# fast line still under the slow, within NEAR_DOT_GAP points and rising, the
+# slow under GREEN_DOT_ZONE, price above the 200-day. A name to watch, never a
+# signal: nothing trades on it.
+NEAR_DOT_GAP = 5.0
+
+
+def green_dot_setup(ctx: StrategyContext) -> tuple[float, float, float, float] | None:
+    """(price, sma200, fast, slow) when the green dot is one cross away: the
+    fast stochastic below the slow by at most NEAR_DOT_GAP and rising, the slow
+    under GREEN_DOT_ZONE, in an uptrend. Else None."""
+    bars = ctx.bars
+    price = float(bars[-1].close)
+    sma200 = last(indicator("sma", ctx.daily, period=TREND_SLOW_SESSIONS)["value"])
+    period, k, d = STOCH_SESSIONS
+    stoch = indicator("stoch", bars, period=ctx.periods(period), k=ctx.periods(k), d=ctx.periods(d))
+    fast, slow = last(stoch["fast"]), last(stoch["slow"])
+    fast_prev = prior(stoch["fast"], 1)
+    if None in (sma200, fast, slow, fast_prev):
+        return None
+    assert sma200 is not None and fast is not None and slow is not None
+    assert fast_prev is not None
+    if price <= sma200 or slow >= GREEN_DOT_ZONE:
+        return None
+    if not (fast <= slow and slow - fast <= NEAR_DOT_GAP and fast > fast_prev):
+        return None
+    return price, sma200, fast, slow
+
+
 def _green_dot_score(price: float, sma200: float, slow_prev: float) -> float:
     depth = clamp01((GREEN_DOT_ZONE - slow_prev) / GREEN_DOT_ZONE)
     trend = clamp01((price / sma200 - 1) / 0.20)

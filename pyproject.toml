@@ -17,7 +17,7 @@ dependencies = [
     "lxml>=6.1.1",
     # Not on PyPI: the release tarball of a git tag. A tarball, not git+, because
     # the image installs with pip and has no git.
-    "sb-notify @ https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.7.0.tar.gz",
+    "sb-notify @ https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.8.0.tar.gz",
 ]
 
 # The judgement half of the decision review, and the only part of trd that talks

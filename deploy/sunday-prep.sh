@@ -2,7 +2,8 @@
 # Sunday Prep cron wrapper — run by launchd on the mac mini Sunday evenings.
 # Refreshes market data, writes the week-ahead briefing snapshot to
 # $TRD_HOME/prep/<date>.{json,md} so every Mac (and a Claude session) can read
-# it, and sends it as one Telegram message to the private alert chat (SB-1436).
+# it, and sends it to the private alert chat (SB-1436), then the green dots
+# (SB-2329). Both also go to Slack #trd when live.env has TRD_SLACK_CHANNEL_WEBHOOK.
 #
 # launchd does NOT load your shell profile, so set TRD_HOME and PATH explicitly
 # below (or via the plist's EnvironmentVariables) before installing.
@@ -16,8 +17,12 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 # deploy — the same binary alloc-report.sh uses. A 'uv tool install' copy on
 # PATH is only as new as the last time someone remembered to reinstall it.
 TRD="${TRD_BIN:-$HOME/.trd-runner/venv/bin/trd}"
-# Telegram token and chat ids. Without it the briefing is still written; only
-# the message is skipped.
+# The live engine home: the brief's second message, green dots for tonight's
+# overnight session and the next open, sized for the human slots (SB-2329).
+# Read-only. Unset or missing = no dots message.
+export TRD_LIVE_HOME="${TRD_LIVE_HOME:-$HOME/.trd-live}"
+# Telegram token and chat ids, and TRD_SLACK_CHANNEL_WEBHOOK for the Slack copy.
+# Without the file the briefing is still written; only the messages are skipped.
 ENV_FILE="${RH_ENV_FILE:-$HOME/.config/trd/live.env}"
 # ----------------------------------------------------------------------------
 

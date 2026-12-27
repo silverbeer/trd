@@ -220,7 +220,7 @@ trd dca status|ls|edit|pause|resume   # quick view, list, partial update, lifecy
                                       # edit --alloc IVV=25 --alloc IXUS=25 ... re-targets the plan
                                       # (weights sum to 100); recorded buys keep their symbols,
                                       # only future contributions follow the new split
-trd sunday-prep [--json] [--snapshot] [--date ISO]   # alias 'trd prep'
+trd sunday-prep [--json] [--snapshot] [--date ISO] [--notify] [--dots-home PATH]   # alias 'trd prep'
                                       # week-ahead briefing: futures, macro calendar, curated-universe
                                       # earnings, sector leadership, VIX, SPY/QQQ/IWM levels, themes,
                                       # watchlist, risks. Deterministic narrative; --snapshot writes
@@ -233,6 +233,18 @@ trd sunday-prep [--json] [--snapshot] [--date ISO]   # alias 'trd prep'
                                       # jobless claims move a day early, payrolls are left out
                                       # --notify: one Telegram message (HTML, phone-first) to the PRIVATE
                                       # alert chat — the Sunday 18:05 job sends it (deploy/sunday-prep.sh)
+                                      # SB-2329: sections (<hr>: Slack dividers + header, Telegram blank
+                                      # line), a monospace futures board, collapsed themes/watchlist/
+                                      # risks. --dots-home / TRD_LIVE_HOME (read-only) adds a SECOND
+                                      # message: the human sleeve (slots, one slot, settled), green dots
+                                      # priced for the OVERNIGHT session before the next open (whole
+                                      # shares only, limit = off_hours.default_limit, inside one slot:
+                                      # human_brief.overnight_fit) and for the open (fractional, one
+                                      # slot), names whose one share fits a slot, and NEAR DOTS
+                                      # (strategies.green_dot_setup: fast under slow by <= 5 and rising,
+                                      # slow < 50, above the 200-day — a watch, never a signal), with
+                                      # [🟢 Dots][💵 Live] buttons. Both messages also go to Slack #trd
+                                      # (send(slack=True), owner's choice 2026-12-27; no buttons there)
 trd learn [TERM]                      # investing dictionary: every term + exact formula trd uses
                                       # incl. engine terms (r-multiple, expectancy, survivorship);
                                       # indicator/strategy/exit entries generate from the registries

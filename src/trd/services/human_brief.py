@@ -32,10 +32,16 @@ from decimal import ROUND_DOWN, Decimal
 
 from pydantic import BaseModel, computed_field
 
-from trd.data.market_calendar import MARKET_HOLIDAYS, session_close
+from trd.data.market_calendar import (
+    MARKET_HOLIDAYS,
+    OVERNIGHT_OPEN,
+    next_session_open,
+    session_close,
+)
 from trd.engine import REGISTRY as STRATEGIES
 from trd.engine.bars import DAILY, BarSource
 from trd.engine.base import StrategyContext, indicator
+from trd.engine.strategies import green_dot_setup
 from trd.models import DailyBar, Instrument, Side, SizingMode, is_human
 from trd.services.engine import (
     EngineService,
@@ -44,6 +50,7 @@ from trd.services.engine import (
     plan_entry,
     stop_distance,
 )
+from trd.services.off_hours import default_limit
 from trd.services.outcomes import excursion, resolution
 
 # --- thresholds. Module constants on purpose: a screen with a tuned threshold
@@ -235,6 +242,60 @@ class GreenDots(BaseModel):
     def flush(self) -> bool:
         """Dots everywhere at once: a market-wide dip and bounce."""
         return self.screened >= MIN_BREADTH_NAMES and self.fired >= self.screened * DOT_FLUSH_SHARE
+
+
+MAX_NEAR_DOTS = 8
+
+
+class OvernightFit(BaseModel):
+    """What one human slot buys in the overnight session (SB-2329): whole shares
+    only, as a limit order at the close plus the after-hours band
+    (off_hours.default_limit, the price the human buy would send)."""
+
+    limit: Decimal
+    shares: int  # 0 = one share costs more than a slot
+    cost: Decimal  # shares x limit; one share's price when shares is 0
+
+
+class NearDot(BaseModel):
+    """A name one stochastic cross short of a green dot (SB-2329). A watch, not a
+    signal."""
+
+    symbol: str
+    close: Decimal
+    above_200_pct: Decimal
+    fast: float
+    slow: float
+    gap: float
+    owner: str | None = None
+    earnings_on: date | None = None
+
+
+class WeekendDots(BaseModel):
+    """The Sunday brief's green dots (SB-2329): the last session's dots and near
+    dots, priced for tonight's overnight session (whole shares inside one slot)
+    and for the Monday open (fractional, one slot)."""
+
+    dots: GreenDots
+    near: list[NearDot] = []
+    near_found: int = 0
+    sleeve: SleeveState = SleeveState()
+    overnight_opens: datetime | None = None
+    session_opens: datetime | None = None
+    overnight: dict[str, OvernightFit] = {}
+    # Universe names whose one share fits a slot overnight, cheapest first: the
+    # only names a dot could be bought on tonight.
+    under_slot: list[str] = []
+    under_slot_count: int = 0
+
+
+def overnight_fit(price: Decimal, slot: Decimal) -> OvernightFit:
+    """Whole shares of `price` one `slot` buys overnight, at the limit price the
+    runner would send (the quote plus the after-hours band, on the tick)."""
+    limit = default_limit(Side.BUY, price)
+    shares = int(slot // limit) if limit > 0 else 0
+    cost = limit * shares if shares else limit
+    return OvernightFit(limit=limit, shares=shares, cost=cost.quantize(Decimal("0.01")))
 
 
 class HumanBrief(BaseModel):
@@ -952,6 +1013,79 @@ class HumanBriefService:
             target_price=target.quantize(Decimal("0.01")),
             quantity=quantity,
             risk=risk,
+        )
+
+    def weekend_dots(self, on: date, now: datetime | None = None) -> WeekendDots:
+        """The Sunday brief's dots (SB-2329): green_dots on the newest session up
+        to `on`, the near dots beside them, and each priced for the overnight
+        session before the next open and for that open. Read-only."""
+        moment = now or datetime.now()
+        loaded = [(inst, self._series(inst, on)) for inst in self.engine.universe()]
+        sleeve = self._sleeve(on)
+        dots = self.green_dots(on, now=moment, loaded=loaded, sleeve=sleeve)
+        account = self.engine.account()
+        owners: dict[str, str] = {}
+        for position, held in self.engine.positions.list_open(account.id):
+            owners[held.symbol] = (
+                "already in a human slot" if is_human(position.strategy) else "held by the engine"
+            )
+        for intent, wanted in self.engine.intents.list_open(account.id):
+            owners.setdefault(wanted.symbol, f"a {intent.side.value} order is in flight")
+
+        near: list[NearDot] = []
+        warmup = STRATEGIES[GREEN_DOT].warmup_bars(DAILY)
+        for instrument, series in loaded:
+            if dots.as_of is None or len(series) < warmup or series.bars[-1].date != dots.as_of:
+                continue
+            if series.break_in_window(len(series) - 1):
+                continue
+            ctx = StrategyContext(bars=series.bars, daily=series.bars[:-1], timeframe=DAILY)
+            hit = green_dot_setup(ctx)
+            if hit is None:
+                continue
+            price, sma200, fast, slow = hit
+            above = _dec((price / sma200 - 1) * 100)
+            assert above is not None
+            near.append(
+                NearDot(
+                    symbol=instrument.symbol,
+                    close=series.bars[-1].close,
+                    above_200_pct=above,
+                    fast=round(fast, 1),
+                    slow=round(slow, 1),
+                    gap=round(slow - fast, 1),
+                    owner=owners.get(instrument.symbol),
+                    earnings_on=self.engine.earnings.next_for_instrument(
+                        instrument.id, start=dots.as_of
+                    ),
+                )
+            )
+        near.sort(key=lambda n: (n.owner is not None, n.gap))
+
+        opens = next_session_open(moment)
+        overnight_opens = datetime.combine(opens.date() - timedelta(days=1), OVERNIGHT_OPEN)
+        fits: dict[str, OvernightFit] = {}
+        under: list[tuple[Decimal, str]] = []
+        if sleeve.configured and sleeve.size:
+            for instrument, series in loaded:
+                if len(series) and series.bars[-1].date == dots.as_of:
+                    fit = overnight_fit(series.bars[-1].close, sleeve.size)
+                    if fit.shares:
+                        under.append((fit.limit, instrument.symbol))
+            for d in dots.dots:
+                fits[d.symbol] = overnight_fit(d.close, sleeve.size)
+            for n in near[:MAX_NEAR_DOTS]:
+                fits[n.symbol] = overnight_fit(n.close, sleeve.size)
+        return WeekendDots(
+            dots=dots,
+            near=near[:MAX_NEAR_DOTS],
+            near_found=len(near),
+            sleeve=sleeve,
+            overnight_opens=overnight_opens,
+            session_opens=opens,
+            overnight=fits,
+            under_slot=[symbol for _, symbol in sorted(under)[:MAX_NEAR_DOTS]],
+            under_slot_count=len(under),
         )
 
     def _sleeve(self, on: date) -> SleeveState:
