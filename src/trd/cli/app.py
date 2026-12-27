@@ -6,7 +6,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any
@@ -20,6 +20,7 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 from rich.text import Text
 from sb_notify import Action
+from sb_notify.markup import to_text
 from typer.core import TyperGroup
 
 from trd.build import build_version
@@ -152,6 +153,7 @@ from trd.notify.messages import (
     review_message,
     streak_message,
     sunday_prep_message,
+    weekend_dots_message,
     win_loss_message,
 )
 from trd.notify.privacy import private_terms
@@ -228,7 +230,12 @@ from trd.services.exit_nudge import minutes_waiting as nudge_minutes
 from trd.services.exit_nudge import save_state as save_nudge_state
 from trd.services.exit_whatif import ExitWhatIfService, parse_variants
 from trd.services.human import HumanService
-from trd.services.human_brief import STUDY_SAMPLES, STUDY_SEED, HumanBriefService
+from trd.services.human_brief import (
+    STUDY_SAMPLES,
+    STUDY_SEED,
+    HumanBriefService,
+    WeekendDots,
+)
 from trd.services.indicators import seed_defaults
 from trd.services.ira_compare import IraCompareService
 from trd.services.laggard import SELL_COST_PCT, LaggardService
@@ -1245,9 +1252,18 @@ def sunday_prep(
         typer.Option(
             "--notify",
             help="Send the briefing to your private Telegram chat (the alert chat, "
-            "never the channel).",
+            "never the channel), and to Slack #trd when TRD_SLACK_CHANNEL_WEBHOOK is set.",
         ),
     ] = False,
+    dots_home: Annotated[
+        str | None,
+        typer.Option(
+            "--dots-home",
+            envvar="TRD_LIVE_HOME",
+            help="The live engine home: adds the green dots for tonight's overnight "
+            "session and the next open, sized for your human slots (read-only).",
+        ),
+    ] = None,
 ) -> None:
     """Sunday Prep: a structured week-ahead briefing — futures, macro events, earnings,
     sector leadership, volatility, key levels, themes, a watchlist, and risks.
@@ -1270,11 +1286,25 @@ def sunday_prep(
     service = SundayPrepService(YFinanceProvider())
     with _spinner("Building Sunday Prep — futures, sectors, earnings, levels..."):
         briefing = service.build(reference)
+    dots_message: str | None = None
+    weekend: WeekendDots | None = None
+    if dots_home:
+        try:
+            weekend = _weekend_dots(Path(dots_home).expanduser(), reference)
+        except TrdError as exc:
+            _fail(exc)
+            return
+        dots_message = weekend_dots_message(weekend)
     if as_json:
-        console.print_json(briefing.model_dump_json())
+        doc = _json.loads(briefing.model_dump_json())
+        if weekend is not None:
+            doc["green_dots"] = weekend.model_dump(mode="json")
+        console.print_json(_json.dumps(doc))
     else:
         for renderable in sunday_prep_renderables(briefing):
             console.print(renderable)
+        if dots_message is not None:
+            console.print(to_text(dots_message))
     if snapshot:
         PrepHistoryService(connect(get_settings().db_path)).save(briefing)
         path = _write_prep_markdown(briefing)
@@ -1286,12 +1316,34 @@ def sunday_prep(
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
         try:
-            notifier.send(sunday_prep_message(briefing), html=True)
+            # Slack too (SB-2329): the owner's choice for this brief.
+            notifier.send(sunday_prep_message(briefing), html=True, slack=True)
+            if dots_message is not None:
+                notifier.send(
+                    dots_message, html=True, kind="trd.prep_dots", actions=BRIEF_BUTTONS, slack=True
+                )
         except TrdError as exc:  # NotifyError: delivery failed, token never shown
             _fail(exc)
             return
         if not as_json:
             console.print("[dim]Sent to your private Telegram chat.[/dim]")
+
+
+def _weekend_dots(home: Path, reference: date) -> WeekendDots:
+    """The live engine's green dots for the Sunday brief (SB-2329), read-only."""
+    db_path = home / "trd.duckdb"
+    if not db_path.exists():
+        raise TrdError(f"No engine database at {db_path} (--dots-home / TRD_LIVE_HOME).")
+    conn = connect_read_only(db_path)
+    try:
+        # A past --date reads as that evening, when the brief would have run.
+        now = datetime.now()
+        if reference != now.date():
+            now = datetime.combine(reference, time(18, 5))
+        service = HumanBriefService(EngineService(conn, YFinanceProvider()))
+        return service.weekend_dots(reference, now=now)
+    finally:
+        conn.close()
 
 
 account_app = typer.Typer(

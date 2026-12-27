@@ -29,6 +29,7 @@ Telegram stays the record.
 import logging
 import os
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 
 import httpx
 from sb_notify import Action, Event, MessageFormat, NotifyStatus, notify
@@ -101,8 +102,10 @@ class TelegramNotifier:
         # Only a routed CHANNEL message is mirrored: a bot reply (routed=False)
         # never went to the channel, and a private one is a call to action on
         # real money that stays in the owner's chat.
-        mirror = routed and audience == CHANNEL and not self.config
-        self.slack_webhook = source.get(SLACK_MIRROR_ENV, "").strip() if mirror else ""
+        mirror = routed and not self.config
+        self._webhook = source.get(SLACK_MIRROR_ENV, "").strip() if mirror else ""
+        # What a send mirrors on its own: the channel's messages only.
+        self.slack_webhook = self._webhook if audience == CHANNEL else ""
 
     def send(
         self,
@@ -110,6 +113,7 @@ class TelegramNotifier:
         html: bool = False,
         kind: str | None = None,
         actions: Sequence[Action] = (),
+        slack: bool = False,
     ) -> None:
         # Plain text by default: signal reasons carry %, em-dashes and
         # parentheses, and markup would reject the whole message on one
@@ -136,8 +140,11 @@ class TelegramNotifier:
             self._route(event)
         else:
             self._direct(event)
-            if self.slack_webhook:
-                self._mirror(event)
+            # `slack` mirrors a PRIVATE message too: only where the owner chose
+            # it (the Sunday brief, SB-2329; Slack #trd is private to them).
+            webhook = self._webhook if slack else self.slack_webhook
+            if webhook:
+                self._mirror(event, webhook)
 
     def _direct(self, event: Event) -> None:
         sink = TelegramSink(transport=_TRANSPORT, token=self.token)
@@ -148,16 +155,16 @@ class TelegramNotifier:
             # URL — the token is in it.
             raise NotifyError(f"Telegram rejected the message ({exc}).") from None
 
-    def _mirror(self, event: Event) -> None:
-        """The same message to Slack. Best effort: Telegram already has it."""
-        if event.tags.get("audience") != CHANNEL:
-            return
+    def _mirror(self, event: Event, webhook: str) -> None:
+        """The same message to Slack. Best effort: Telegram already has it.
+        Without its buttons: an incoming webhook draws them, but nothing on
+        Slack answers a press yet."""
         sink = SlackSink(transport=_TRANSPORT)
         try:
             # A direct send skips the router's check that this is a Slack
             # webhook URL (the guard against posting anywhere else): run it here.
-            sink.validate_destination(self.slack_webhook)
-            sink.send_event(self.slack_webhook, event)
+            sink.validate_destination(webhook)
+            sink.send_event(webhook, replace(event, actions=()))
         except (DeliveryError, NotificationConfigError, InvalidDestinationError) as exc:
             # The error names the platform and status, never the webhook URL.
             log.warning("Slack mirror failed (%s); Telegram delivered.", exc)

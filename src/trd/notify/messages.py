@@ -56,7 +56,7 @@ from trd.notify.telegram import LIVE_LABEL
 from trd.services.benchmark import BENCHMARK
 from trd.services.daily_report import DailyReport, EngineDay, ExitEvent, TwinDivergence
 from trd.services.engine import ScanFill, ScanResult
-from trd.services.human_brief import GreenDots, HumanBrief
+from trd.services.human_brief import GreenDots, HumanBrief, WeekendDots
 from trd.services.ira_compare import AccountResult, CompareReport, WindowResult
 from trd.services.live_now import LiveNow, NowPosition, Sleeve
 from trd.services.live_report import LivePosition, LiveReport
@@ -1808,56 +1808,87 @@ def _prep_level(level: KeyLevel) -> str:
     return f"<b>{_h(level.symbol)}</b> {level.price:,.2f}{sma50}{trend}"
 
 
-def sunday_prep_message(briefing: SundayPrepBriefing) -> str:
-    """The week-ahead briefing as one Telegram HTML message (SB-1436).
+# A section break (SB-2329): sb-notify draws it as a divider on Slack and a
+# blank line on Telegram, whose HTML has no <hr>.
+SECTION = "<hr>"
 
-    Phone first: the tone sentence, then what moves the open (futures, oil,
-    gold, VIX), the dated events and earnings by day, who led and lagged, where
-    SPY/QQQ/IWM sit against their averages, then themes, a watchlist and the
-    risks. The markdown snapshot keeps every row and every 'why'; this keeps
-    what is worth reading on a Sunday evening. Every string from the provider or
-    the calendar is escaped. Market data only — no holding or account appears.
+
+def _sectioned(*sections: list[str]) -> str:
+    """Non-empty sections joined by section breaks."""
+    return f"\n{SECTION}\n".join("\n".join(lines) for lines in sections if lines)
+
+
+def _collapsed(lines: list[str]) -> str:
+    """Lines inside Telegram's collapsed quote: tap to open. Elsewhere a quote."""
+    return "<blockquote expandable>" + "\n".join(lines) + "</blockquote>"
+
+
+def _board(rows: list[tuple[str, str]]) -> str:
+    """Label/value rows as a monospace block, values aligned (no emoji inside:
+    their width differs by platform)."""
+    width = max((len(label) for label, _ in rows), default=0)
+    body = "\n".join(f"{_h(label.ljust(width))}  {_h(value)}" for label, value in rows)
+    return f"<pre>{body}</pre>"
+
+
+def sunday_prep_message(briefing: SundayPrepBriefing) -> str:
+    """The week-ahead briefing as one Telegram HTML message (SB-1436, SB-2329).
+
+    Phone first, in sections (a divider on Slack, a blank line on Telegram):
+    the tone, a board of what moves the open (futures, commodities, VIX), the
+    short week, dated events and earnings by day, last week's sectors and the
+    key levels, then themes, the watchlist and the risks collapsed (tap to
+    open). The markdown snapshot keeps every row and every 'why'. Every string
+    from the provider or the calendar is escaped. Market data only — no holding
+    or account appears; the green dots are their own message.
     """
     b = briefing
+    moods = "".join(_prep_mood(q.change_pct) for q in b.futures)
     head = [
-        f"🗓 <b>Week ahead</b> · {b.week_start:%b %-d} → {b.week_end:%b %-d}",
-        "",
+        f"<b>🗓 Week ahead · {b.week_start:%b %-d} → {b.week_end:%b %-d}</b>",
         f"<i>{_h(b.tone)}</i>",
     ]
 
-    market = ["", "🌙 <b>Futures</b>"]
-    market += [_prep_quote(q) for q in b.futures]
-    if b.commodities:
-        market += ["", "🛢 <b>Commodities</b>", *(_prep_quote(q) for q in b.commodities)]
+    def _row(q: FuturesQuote) -> tuple[str, str]:
+        change = f"{q.change_pct:+.2f}%" if q.change_pct is not None else "—"
+        # The heading says futures; a phone's monospace line is ~35 characters.
+        return q.label.replace(" Futures", ""), change + (" !" if q.unusual else "")
+
     vol = b.volatility
     vix = f"{vol.vix:.2f}" if vol.vix is not None else "—"
-    market += ["", f"{_prep_vix(vol.band)} <b>VIX {vix}</b> · {_h(vol.band)}", _h(vol.note)]
+    rows = [_row(q) for q in b.futures] + [_row(q) for q in b.commodities]
+    rows.append(("VIX", vix))
+    market = [
+        f"🌙 <b>Futures into the open</b> {moods}",
+        _board(rows),
+        f"{_prep_vix(vol.band)} <i>VIX {_h(vol.band)}. {_h(vol.note)}</i>",
+    ]
+    if any(q.unusual for q in [*b.futures, *b.commodities]):
+        market.append("<i>! = an unusual move</i>")
 
     # Never dropped to fit: a closed session changes what every other line means.
     closures: list[str] = []
     if b.closures:
-        closures = ["", "🏖 <b>Short week</b>"]
+        closures = ["🏖 <b>Short week</b>"]
         for c in b.closures:
             what = "market closed" if c.kind == "closed" else f"closes {_h(c.close_time_et)}"
             closures.append(f"• <b>{c.date:%a}</b> — {what} · {_h(c.name)}")
 
-    events: list[str] = []
+    calendar: list[str] = []
     if b.econ_events:
-        events = ["", "📅 <b>Big events</b>"]
+        calendar = ["📅 <b>Big events</b>"]
         for e in b.econ_events:
             when = f"{e.date:%a} {_h(e.time_et)}".strip()
-            events.append(f"• <b>{when}</b> — {_h(e.name)}")
-
-    earnings: list[str] = []
+            calendar.append(f"• <b>{when}</b> — {_h(e.name)}")
     if b.earnings:
-        earnings = ["", f"💼 <b>Earnings</b> · {len(b.earnings)} notable"]
+        calendar += ["", f"💼 <b>Earnings</b> · {len(b.earnings)} notable"]
         by_day: dict[str, list[str]] = {}
         for item in sorted(b.earnings, key=lambda i: i.date):
             by_day.setdefault(f"{item.date:%a}", []).append(_h(item.symbol))
         for day, symbols in by_day.items():
             more = len(symbols) - PREP_EARNINGS_PER_DAY
             shown = " · ".join(symbols[:PREP_EARNINGS_PER_DAY]) + (f" +{more}" if more > 0 else "")
-            earnings.append(f"<b>{day}</b> {shown}")
+            calendar.append(f"<b>{day}</b> {shown}")
 
     def _moves(rows: list[SectorMove]) -> str:
         return " · ".join(
@@ -1867,7 +1898,7 @@ def sunday_prep_message(briefing: SundayPrepBriefing) -> str:
 
     sectors: list[str] = []
     if b.sector_leaders or b.sector_laggards:
-        sectors = ["", "🏁 <b>Last week's sectors</b>"]
+        sectors = ["🏁 <b>Last week's sectors</b>"]
         if b.sector_leaders:
             sectors.append(f"🏆 {_moves(b.sector_leaders)}")
         if b.sector_laggards:
@@ -1875,12 +1906,14 @@ def sunday_prep_message(briefing: SundayPrepBriefing) -> str:
 
     levels: list[str] = []
     if b.key_levels:
-        levels = ["", "📏 <b>Key levels</b>", *(_prep_level(level) for level in b.key_levels)]
+        levels = ["📏 <b>Key levels</b>", *(_prep_level(level) for level in b.key_levels)]
 
     themes: list[str] = []
     if b.themes:
-        themes = ["", "🎯 <b>Themes</b>"]
-        themes += [f"• <b>{_h(t.title)}</b> — {_h(t.why)}" for t in b.themes]
+        themes = [
+            "🎯 <b>Themes</b> <i>(tap to open)</i>",
+            _collapsed([f"• <b>{_h(t.title)}</b> — {_h(t.why)}" for t in b.themes]),
+        ]
 
     # Earnings names are listed by day above and the key-level ETFs have their
     # own lines; the watchlist adds the rest.
@@ -1892,33 +1925,33 @@ def sunday_prep_message(briefing: SundayPrepBriefing) -> str:
     ]
     watch: list[str] = []
     if watch_items:
-        watch = ["", "👀 <b>On the watchlist</b>"]
-        watch += [f"• <b>{_h(w.symbol)}</b> — {_h(w.rationale)}" for w in watch_items]
-        watch.append("<i>Candidates to study, not recommendations.</i>")
+        watch = [
+            "👀 <b>On the watchlist</b> <i>(tap to open)</i>",
+            _collapsed(
+                [f"• <b>{_h(w.symbol)}</b> — {_h(w.rationale)}" for w in watch_items]
+                + ["<i>Candidates to study, not recommendations.</i>"]
+            ),
+        ]
 
     risks: list[str] = []
     if b.risks:
-        risks = ["", "⚠️ <b>Risks</b>", *(f"• {_h(r)}" for r in b.risks)]
+        risks = ["⚠️ <b>Risks</b>", _collapsed([f"• {_h(r)}" for r in b.risks])]
 
-    close = ["", f"🧭 <b>{_h(b.prompt_question)}</b>"]
+    close = [f"🧭 <b>{_h(b.prompt_question)}</b>"]
 
     # Least load-bearing first: what to drop when the week is too busy to fit.
     optional = [watch, themes, sectors, levels]
     while True:
-        text = "\n".join(
-            [
-                *head,
-                *closures,
-                *market,
-                *events,
-                *earnings,
-                *sectors,
-                *levels,
-                *themes,
-                *watch,
-                *risks,
-                *close,
-            ]
+        text = _sectioned(
+            head,
+            market,
+            closures,
+            calendar,
+            sectors + ([""] if sectors and levels else []) + levels,
+            themes,
+            watch,
+            risks,
+            close,
         )
         if len(text) <= TELEGRAM_MAX_CHARS or not any(optional):
             return text
@@ -1926,6 +1959,126 @@ def sunday_prep_message(briefing: SundayPrepBriefing) -> str:
             if section:
                 section.clear()
                 break
+
+
+def _cents(value: Decimal) -> str:
+    return _usd(value, cents=True)
+
+
+def weekend_dots_message(w: WeekendDots) -> str:
+    """The Sunday brief's second message (SB-2329): green dots for the two ways
+    in before Monday — the overnight session tonight (whole shares only, limit
+    orders, inside one slot) and the Monday open (fractional, one slot) — plus
+    the near dots to watch. Your sleeve first: with no free slot, nothing below
+    can be bought until a position sells. A screen, never an order."""
+    d = w.dots
+    sleeve = w.sleeve
+    read = f"{d.as_of:%a %b %-d} close" if d.as_of else "no session stored"
+    head = [
+        "<b>🎯 Green dots · your picks</b>",
+        f"<i>Read on {read} · {d.fired} of {d.screened} fired · {w.near_found} near</i>",
+    ]
+
+    mine: list[str] = []
+    if sleeve.configured and sleeve.size:
+        cash = _cents(sleeve.buying_power) if sleeve.buying_power is not None else "—"
+        mine = [
+            "🧑 <b>Your sleeve</b>",
+            _board(
+                [
+                    ("Slots", f"{sleeve.used}/{sleeve.slots} used · {sleeve.free} free"),
+                    ("One slot", _cents(sleeve.size)),
+                    ("Settled", cash),
+                ]
+            ),
+        ]
+        if sleeve.halted:
+            mine.append("⛔ <b>Human buys halted</b> — " + _h(sleeve.halt_reason or "loss stop"))
+        elif not sleeve.free:
+            mine.append("⛔ <b>No free slot</b>: a buy waits until one of your picks sells.")
+    else:
+        mine = ["🧑 <i>No human sleeve on this engine: sizes left out.</i>"]
+
+    def _fit(symbol: str) -> str:
+        fit = w.overnight.get(symbol)
+        if fit is None:
+            return ""
+        if fit.shares:
+            return f"🌙 {fit.shares} sh @ ≤{_cents(fit.limit)} = {_cents(fit.cost)} ✅"
+        return f"🌙 1 sh {_cents(fit.cost)} ✗ over a slot"
+
+    slot = _cents(sleeve.size) if sleeve.size else "one slot"
+    opens = w.overnight_opens
+    overnight = [
+        f"🌙 <b>Overnight · {opens:%a} {opens:%-I %p} ET</b>" if opens else "🌙 <b>Overnight</b>",
+        f"<i>Whole shares only · limit orders · {slot} a slot</i>",
+    ]
+    tonight = [
+        (x.symbol, w.overnight[x.symbol])
+        for x in [*d.dots, *w.near]
+        if x.owner is None and x.symbol in w.overnight
+    ]
+    fits = [(sym, f) for sym, f in tonight if f.shares]
+    if fits:
+        overnight += [f"• <b>{_h(sym)}</b> {_fit(sym)}" for sym, f in fits]
+    else:
+        overnight.append("Nothing on the list fits a slot as a whole share tonight.")
+    if w.under_slot_count:
+        cheap = " · ".join(_h(s) for s in w.under_slot)
+        more = w.under_slot_count - len(w.under_slot)
+        overnight.append(
+            f"<i>{w.under_slot_count} of {d.screened} names have a share under {slot}:</i> "
+            f"{cheap}{f' +{more}' if more > 0 else ''}"
+        )
+
+    so = w.session_opens
+    monday = [
+        f"☀️ <b>{so:%A} open · 9:30 AM ET</b>" if so else "☀️ <b>Next open</b>",
+        f"<i>Fractional shares · market order · {slot} a slot</i>",
+    ]
+    if d.flush:
+        monday.append(
+            f"⚠️ Dots on {d.fired} of {d.screened} names at once: a market-wide dip and bounce."
+        )
+    if not d.dots:
+        monday.append(f"🟢 No green dot fired on {d.as_of:%a}." if d.as_of else "🟢 No dots.")
+    for dot in d.dots:
+        if dot.owner:
+            monday.append(f"🟢 <b>{_h(dot.symbol)}</b> {dot.close:,.2f} — <i>{_h(dot.owner)}</i>")
+            continue
+        size = f" · {dot.quantity.normalize():f} sh" if dot.quantity is not None else ""
+        monday.append(
+            f"🟢 <b>{_h(dot.symbol)}</b> {dot.close:,.2f} · "
+            f"{_brief_pct(dot.above_200_pct)} vs 200d{size}"
+        )
+        plan = f"   stop {dot.stop_price:,.2f} · target {dot.target_price:,.2f}"
+        if dot.risk is not None:
+            plan += f" · risk {_cents(dot.risk)}"
+        monday.append(plan)
+        if dot.earnings_in_window and dot.earnings_on is not None:
+            monday.append(f"   ⚠️ earnings {dot.earnings_on:%a %b %-d}, inside the hold")
+    if d.fired > len(d.dots):
+        monday.append(f"<i>+{d.fired - len(d.dots)} more, weaker.</i>")
+
+    near: list[str] = []
+    if w.near:
+        near = ["👀 <b>Near dots</b> <i>— one cross away; watch, not a signal</i>"]
+        for n in w.near:
+            owner = f" — <i>{_h(n.owner)}</i>" if n.owner else ""
+            near.append(
+                f"• <b>{_h(n.symbol)}</b> {n.close:,.2f} · fast {n.fast:.0f} → slow "
+                f"{n.slow:.0f} (gap {n.gap:.1f}){owner}"
+            )
+            fit = _fit(n.symbol)
+            if fit and not n.owner:
+                near.append(f"   {fit}")
+        if w.near_found > len(w.near):
+            near.append(f"<i>+{w.near_found - len(w.near)} more.</i>")
+    else:
+        near = ["👀 <b>Near dots</b>", "None one cross away."]
+
+    foot = [f"<i>{_h(d.note)}</i>"]
+    return _sectioned(head, mine, overnight, monday, near, foot)
 
 
 Pick = Callable[[AccountResult], WindowResult]

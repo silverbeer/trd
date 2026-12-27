@@ -1193,13 +1193,13 @@ wheels = [
 
 [[package]]
 name = "sb-notify"
-version = "0.7.0"
-source = { url = "https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.7.0.tar.gz" }
+version = "0.8.0"
+source = { url = "https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.8.0.tar.gz" }
 dependencies = [
     { name = "httpx" },
     { name = "tzdata" },
 ]
-sdist = { hash = "sha256:74da8c984372c4050fe3ae107aebfb5e59245df76ccc07206efedd07f7a2e6f4" }
+sdist = { hash = "sha256:c4f55ff0c0ce16eafb6fddd9801f35e3e0d6f95380b6b051217478347460db92" }
 
 [package.metadata]
 requires-dist = [
@@ -1321,7 +1321,7 @@ requires-dist = [
     { name = "pydantic-ai-slim", extras = ["anthropic"], marker = "extra == 'ai'", specifier = ">=2.40" },
     { name = "pydantic-ai-slim", extras = ["anthropic"], marker = "extra == 'vertex'", specifier = ">=2.40" },
     { name = "rich", specifier = ">=13.9" },
-    { name = "sb-notify", url = "https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.7.0.tar.gz" },
+    { name = "sb-notify", url = "https://github.com/silverbeer/sb-notify/archive/refs/tags/v0.8.0.tar.gz" },
     { name = "typer", specifier = ">=0.15" },
     { name = "yfinance", specifier = ">=0.2.54" },
 ]

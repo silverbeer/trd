@@ -265,11 +265,14 @@ def test_telegram_message_carries_every_section(briefing, no_private_terms) -> N
     from trd.notify.privacy import guard
 
     text = sunday_prep_message(briefing)
-    assert text.startswith("🗓 <b>Week ahead</b> · Jun 15 → Jun 19")
+    assert text.startswith("<b>🗓 Week ahead · Jun 15 → Jun 19</b>")
+    assert "<pre>" in text and "<hr>" in text  # the board, and section breaks
+    assert "<blockquote expandable>" in text  # details collapsed
     for head in (
         "Futures",
-        "Commodities",
-        "VIX 12.00",
+        "Gold",
+        "VIX",
+        "12.00",
         "Big events",
         "Earnings",
         "sectors",
@@ -280,7 +283,7 @@ def test_telegram_message_carries_every_section(briefing, no_private_terms) -> N
         assert head in text, head
     assert "<b>Wed</b> NVDA" in text and "<b>Thu</b> AAPL" in text  # earnings by day
     assert "MSFT" not in text  # outside the week
-    assert "Russell" in text and "⚠️" in text  # the outsized futures move is flagged
+    assert "Russell" in text and " !" in text  # the outsized futures move is flagged
     assert "✅ above 200d" in text  # rising index proxies
     assert briefing.prompt_question in text
     assert len(text) <= TELEGRAM_MAX_CHARS
@@ -311,7 +314,7 @@ def test_telegram_message_with_no_data() -> None:
     from trd.notify.messages import sunday_prep_message
 
     text = sunday_prep_message(SundayPrepService(FakeProvider()).build(SUNDAY))
-    assert "VIX —" in text and "Futures" in text
+    assert "VIX" in text and "—" in text and "Futures" in text
 
 
 def test_cli_notify_sends_to_the_private_chat(
@@ -334,7 +337,8 @@ def test_cli_notify_sends_to_the_private_chat(
     result = CliRunner().invoke(app, ["sunday-prep", "--date", "2026-06-14", "--notify"])
     assert result.exit_code == 0, result.output
     assert len(sent) == 1 and sent[0]["chat_id"] == "4242"  # never the channel
-    assert sent[0]["text"].startswith("🗓 <b>Week ahead</b>")
+    assert sent[0]["text"].startswith("<b>🗓 Week ahead")
+    assert "<hr" not in sent[0]["text"]  # Telegram has no <hr>: sb-notify drops it
 
 
 def test_cli_notify_refuses_without_a_private_chat(cli_env, prep_provider, monkeypatch) -> None:
