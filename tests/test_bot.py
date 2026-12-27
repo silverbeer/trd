@@ -52,6 +52,9 @@ class FakeTransport:
         self.offsets: list[int] = []
         self.menu: list[tuple[str, str]] = []
         self.fail_send = False
+        self.answers: list[tuple[str, str | None]] = []
+        self.settled: list[tuple[str, str, str]] = []
+        self.reactions: list[tuple[str, int, str | None]] = []
 
     def get_updates(self, offset: int, timeout: int) -> list[dict[str, Any]]:
         self.offsets.append(offset)
@@ -64,6 +67,17 @@ class FakeTransport:
 
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
         self.menu = list(commands)
+
+    def answer_press(self, press_ref: str, text: str | None = None) -> None:
+        self.answers.append((press_ref, text))
+
+    def settle_buttons(self, chat_id: str, message_ref: str, label: str) -> None:
+        self.settled.append((chat_id, message_ref, label))
+
+    def react(self, chat_id: str, message_id: int, emoji: str | None) -> None:
+        if self.fail_send:
+            raise NotifyError("nope")
+        self.reactions.append((chat_id, message_id, emoji))
 
     # convenience for assertions
     @property

@@ -3,6 +3,7 @@ import json as _json
 import os
 import re
 import sys
+from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
@@ -18,6 +19,7 @@ from rich.live import Live
 from rich.markup import escape as rich_escape
 from rich.table import Table
 from rich.text import Text
+from sb_notify import Action
 from typer.core import TyperGroup
 
 from trd.build import build_version
@@ -114,10 +116,12 @@ from trd.models import (
     EngineMode,
     FillSnapshot,
     IncomeKind,
+    IntentStatus,
     Side,
     SizingMode,
 )
 from trd.models.alloc import AllocTarget, CashFlowKind, CashYield
+from trd.models.engine import HUMAN_STRATEGY
 from trd.notify import alert_notifier_from_env, label_from_env, scan_alert_messages, scan_messages
 from trd.notify.bot import (
     POLL_TIMEOUT,
@@ -125,6 +129,8 @@ from trd.notify.bot import (
     bot_from_env,
     engines_from_env,
 )
+from trd.notify.buttons import BRIEF as BRIEF_BUTTONS
+from trd.notify.buttons import let_run
 from trd.notify.messages import (
     alloc_report_message,
     approval_message,
@@ -149,7 +155,7 @@ from trd.notify.messages import (
     win_loss_message,
 )
 from trd.notify.privacy import private_terms
-from trd.notify.telegram import LIVE_LABEL, PRIVATE, TelegramNotifier
+from trd.notify.telegram import DONE, LIVE_LABEL, PRIVATE, TelegramNotifier, react
 from trd.notify.telegram import from_env as notify_from_env
 from trd.providers import YFinanceProvider
 from trd.providers.quote_cache import quote_cache_from_env
@@ -187,7 +193,7 @@ from trd.services.agenda import (
 from trd.services.alloc import AllocService, CashService, resolve_cash_yield
 from trd.services.alloc_report import AllocReportService
 from trd.services.backtest import BacktestService, EntryFill, FillMode
-from trd.services.commands import CommandQueueService
+from trd.services.commands import AppliedCommand, CommandQueueService
 from trd.services.daily_report import (
     DEFAULT_LIVE_TWIN,
     DEFAULT_WINDOW_DAYS,
@@ -2529,14 +2535,19 @@ def _notify_streaks(service: EngineService, label: str | None) -> None:
 
 
 def _send(
-    messages: list[str], alert: bool = False, live: bool = False, kind: str = "trd.engine"
+    messages: list[str],
+    alert: bool = False,
+    live: bool = False,
+    kind: str = "trd.engine",
+    actions: Sequence[Action] = (),
 ) -> bool:
     """Deliver to the channel, or with `alert` to the live alert chat. Missing
     configuration and delivery failures are warnings, never errors: whatever the
     message reports has already been recorded.
 
     True only when every message was delivered — so a caller can record that a
-    person was told, rather than assume it (SB-1735)."""
+    person was told, rather than assume it (SB-1735). `actions` are buttons
+    under each message: alert (private) messages only (SB-2326)."""
     if not messages:
         return True
     warn = lambda text: err_console.print(f"[yellow]warning:[/yellow] {text}")  # noqa: E731
@@ -2570,7 +2581,7 @@ def _send(
     delivered = True
     for message in messages:
         try:
-            notifier.send(message)
+            notifier.send(message, actions=actions)
         except TrdError as exc:
             warn(f"notification failed: {exc}")
             delivered = False
@@ -2684,25 +2695,31 @@ def engine_apply_queue(
         console.print(f"{mark} {result.message}")
         if not token or not result.announce:
             continue
-        # Back to whoever typed it, not to TELEGRAM_CHAT_ID: that is the fills
-        # channel, and a one-way broadcast is the wrong place to answer a
-        # question one person asked. In a private chat the chat id *is* the
-        # user id, so the queued command already carries the address.
+        _confirm_applied(token, label, result)
+
+
+def _confirm_applied(token: str, label: str | None, result: AppliedCommand) -> None:
+    """Tell whoever typed a queued command what became of it, and mark their
+    message 👍 when it was applied (SB-2326; the bot marked it 👀 on queueing).
+
+    Back to whoever typed it, not to TELEGRAM_CHAT_ID: that is the fills
+    channel, and a one-way broadcast is the wrong place to answer a question
+    one person asked. In a private chat the chat id *is* the user id, so the
+    queued command already carries the address. Neither step fails the run:
+    the command is applied and recorded either way.
+    """
+    chat_id = str(result.command.user_id)
+    try:
+        TelegramNotifier(token, chat_id, audience=PRIVATE, kind="trd.reply", routed=False).send(
+            f"[{label}] {'✅' if result.ok else '⏳' if result.deferred else '⚠️'} {result.message}"
+        )
+    except TrdError as exc:
+        err_console.print(f"[yellow]warning:[/yellow] confirmation failed: {exc}")
+    if result.ok and result.command.message_id is not None:
         try:
-            TelegramNotifier(
-                token,
-                str(result.command.user_id),
-                audience=PRIVATE,
-                kind="trd.reply",
-                routed=False,
-            ).send(
-                f"[{label}] {'✅' if result.ok else '⏳' if result.deferred else '⚠️'} "
-                f"{result.message}"
-            )
+            react(token, chat_id, result.command.message_id, DONE)
         except TrdError as exc:
-            # Same rule as the scan: the command is applied and recorded. An
-            # undelivered confirmation must not fail the run that follows it.
-            err_console.print(f"[yellow]warning:[/yellow] confirmation failed: {exc}")
+            err_console.print(f"[yellow]warning:[/yellow] reaction failed: {exc}")
 
 
 @engine_app.command("scan")
@@ -4497,9 +4514,13 @@ def engine_outbox_ack(
     # Sent before the answer is printed, so the answer can say whether the person
     # was actually told — the runner logs it (SB-1735).
     if notify and approval_id and ack.changed:
-        ack.notified = _send(
-            [approval_message(ack, label_from_env(live=True))], alert=True, kind="trd.approval"
-        )
+        message = approval_message(ack, label_from_env(live=True))
+        actions: tuple[Action, ...] = ()
+        if ack.intent.side == Side.SELL and ack.intent.strategy == HUMAN_STRATEGY:
+            # Your pick, your call (SB-2196, SB-2326): keep it from here.
+            message += "\nTo keep it: decline in the app, then tap 🏃 below."
+            actions = (let_run(ack.symbol),)
+        ack.notified = _send([message], alert=True, kind="trd.approval", actions=actions)
     # A rejected SELL leaves the position held. A manual close is never re-issued
     # by a scan, so without this nobody would learn it failed (SB-1741). The alert
     # chat only — a refused order is a call to act, never for the channel.
@@ -4571,10 +4592,14 @@ def engine_nudge(
     if notify and result.due:
         label = label_from_env(live=True)
         for nudge in result.due:
+            human_ask = (
+                nudge.waiting.human and nudge.waiting.status == IntentStatus.AWAITING_APPROVAL
+            )
             if _send(
                 [exit_waiting_message(nudge.waiting, nudge.minutes, label)],
                 alert=True,
                 kind="trd.exit_nudge",
+                actions=(let_run(nudge.waiting.symbol),) if human_ask else (),
             ):
                 state[nudge.waiting.intent_id] = now
                 result.sent.append(nudge.waiting.intent_id)
@@ -5153,7 +5178,7 @@ def engine_human_brief(
             _fail(TrdError(refused[0] if refused else "No TELEGRAM_BOT_TOKEN set."))
             return
         try:
-            notifier.send(message, html=True)
+            notifier.send(message, html=True, actions=BRIEF_BUTTONS)
         except TrdError as exc:  # NotifyError: delivery failed, token never shown
             _fail(exc)
             return

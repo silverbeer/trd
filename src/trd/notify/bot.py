@@ -39,10 +39,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from sb_notify import Dispatcher, Press, receive_telegram
+
 from trd.errors import NotifyError, ProviderError, SymbolNotFoundError, TrdError
 from trd.models import InstrumentInfo
 from trd.models.engine import ShortName, describe_short
 from trd.notify.privacy import guard, redact_firms
+from trd.notify.telegram import WORKING, PressAnswers, react
 from trd.services.commands import QUEUE_DIR, CommandKind, enqueue
 from trd.timeframes import SESSION_MINUTES, SESSION_OPEN_MINUTE
 
@@ -98,6 +101,16 @@ class Transport(Protocol):
 
     def set_commands(self, commands: list[tuple[str, str]]) -> None: ...
 
+    # Buttons and reactions (SB-2326). The first two answer a press and may
+    # raise sb-notify's DeliveryError, which receive_telegram logs; react
+    # raises NotifyError.
+
+    def answer_press(self, press_ref: str, text: str | None = None) -> None: ...
+
+    def settle_buttons(self, chat_id: str, message_ref: str, label: str) -> None: ...
+
+    def react(self, chat_id: str, message_id: int, emoji: str | None) -> None: ...
+
 
 def _log(message: str) -> None:
     """Operator-facing diagnostics, straight to stdout.
@@ -144,9 +157,10 @@ class TelegramTransport:
     def get_updates(self, offset: int, timeout: int) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout,
-            # Only messages. Edits, callbacks and channel posts are dropped by
-            # Telegram before they reach us rather than being parsed and ignored.
-            "allowed_updates": ["message"],
+            # Messages and button presses (SB-2326). Edits and channel posts
+            # are dropped by Telegram before they reach us rather than being
+            # parsed and ignored.
+            "allowed_updates": ["message", "callback_query"],
         }
         if offset:
             payload["offset"] = offset
@@ -173,6 +187,15 @@ class TelegramTransport:
             {"commands": [{"command": c, "description": d} for c, d in commands]},
             timeout=15,
         )
+
+    def answer_press(self, press_ref: str, text: str | None = None) -> None:
+        PressAnswers(self.token).answer_press(press_ref, text)
+
+    def settle_buttons(self, chat_id: str, message_ref: str, label: str) -> None:
+        PressAnswers(self.token).settle_buttons(chat_id, message_ref, label)
+
+    def react(self, chat_id: str, message_id: int, emoji: str | None) -> None:
+        react(self.token, chat_id, message_id, emoji)
 
 
 # --------------------------------------------------------------- parsing
@@ -580,6 +603,12 @@ class CommandBot:
         # without a market-data provider — the tests run offline, and this is the
         # one place it touches anything but Telegram and the queue directories.
         self.verify_symbol = verify_symbol
+        # Set by handle() for the update in hand: a queue file is named by its
+        # update_id, and remembers the message to mark 👍 once applied.
+        self._update_id = 0
+        self._message_id: int | None = None
+        self._queued = False
+        self.dispatcher = self._presses()
 
     # ------------------------------------------------------------ offset
 
@@ -635,6 +664,14 @@ class CommandBot:
     # ---------------------------------------------------------- handling
 
     def handle(self, update: dict[str, Any]) -> None:
+        if "callback_query" in update:
+            # A button press (SB-2326). receive_telegram checks the user
+            # against the same allowlist before any handler runs.
+            self._update_id = int(update["update_id"])
+            self._message_id = None
+            self._queued = False
+            receive_telegram(update, self.dispatcher, self.transport)
+            return
         message = update.get("message") or {}
         chat = message.get("chat") or {}
         sender = message.get("from") or {}
@@ -680,12 +717,23 @@ class CommandBot:
             self._reply(chat_id, str(exc))
             return
 
+        self._update_id = int(update["update_id"])
+        raw_message_id = message.get("message_id")
+        self._message_id = int(raw_message_id) if raw_message_id is not None else None
+        self._queued = False
         try:
-            reply = self.run(command, update_id=int(update["update_id"]), user_id=user_id)
+            reply = self.run(command, update_id=self._update_id, user_id=user_id)
         except TrdError as exc:
             self._reply(chat_id, f"failed: {exc}")
             return
         self._reply(chat_id, reply.text)
+        if self._queued and self._message_id is not None:
+            # 👀 = queued, being worked on; the engine's drain sets 👍 when it
+            # has applied it (SB-2326). A courtesy: never fails the command.
+            try:
+                self.transport.react(chat_id, self._message_id, WORKING)
+            except NotifyError as exc:
+                _log(f"reaction in chat {chat_id} failed: {exc}")
 
     def run(self, command: Command, update_id: int, user_id: int) -> Reply:
         if command.kind == "help":
@@ -716,7 +764,7 @@ class CommandBot:
             live = self._live_engine()
             if live is None:
                 return Reply("No live engine among this bot's engines — nothing queued.")
-            enqueue(
+            self._enqueue(
                 live.home,
                 update_id=update_id,
                 kind=command.kind,
@@ -737,7 +785,7 @@ class CommandBot:
             live = self._live_engine()
             if live is None:
                 return Reply("No live engine among this bot's engines — nothing queued.")
-            enqueue(
+            self._enqueue(
                 live.home,
                 update_id=update_id,
                 kind=command.kind,
@@ -755,6 +803,44 @@ class CommandBot:
                 f"{_when_applied()}; you'll get a confirmation here."
             )
         return self._queue(command, update_id=update_id, user_id=user_id)
+
+    def _enqueue(self, home: Path, **fields: Any) -> Path:
+        """`enqueue`, remembering the message it came from (for the 👍)."""
+        self._queued = True
+        return enqueue(home, message_id=self._message_id, **fields)
+
+    # ----------------------------------------------------------- buttons
+
+    def _presses(self) -> Dispatcher:
+        """What each button does (SB-2326). A press queues exactly what typing
+        the command would; read buttons stay pressable (settle=False)."""
+        dispatcher = Dispatcher()
+        users = self.allowed_user_ids
+        dispatcher.on("trd.run", self._press_run, allowed_users=users)
+        dispatcher.on("trd.dots", self._press_show(self._dots), allowed_users=users, settle=False)
+        dispatcher.on("trd.live", self._press_show(self._live), allowed_users=users, settle=False)
+        return dispatcher
+
+    def _press_run(self, press: Press) -> str:
+        """[🏃 Let it run]: '/run SYM' from a button."""
+        symbol = press.payload.upper()
+        if not SYMBOL.match(symbol):
+            raise ValueError(f"not a symbol: {press.payload!r}")
+        reply = self.run(
+            Command(kind=CommandKind.HUMAN_RUN, engines=[], symbol=symbol, value="on"),
+            update_id=self._update_id,
+            user_id=int(press.user_id),
+        )
+        if not self._queued:
+            return reply.text
+        return f"✅ queued: let {symbol} run"
+
+    def _press_show(self, read: Callable[[], str]) -> Callable[[Press], str]:
+        def show(press: Press) -> str:
+            self._reply(press.chat_id or press.user_id, read())
+            return "sent"
+
+        return show
 
     # ------------------------------------------------------------ reads
 
@@ -920,7 +1006,7 @@ class CommandBot:
         name = _describe(info) if info is not None else ""
         if command.kind in (CommandKind.HUMAN_BUY, CommandKind.HUMAN_SELL):
             (engine,) = command.engines
-            enqueue(
+            self._enqueue(
                 engine.home,
                 update_id=update_id,
                 kind=command.kind,
@@ -938,7 +1024,7 @@ class CommandBot:
             )
         written = []
         for engine in command.engines:
-            enqueue(
+            self._enqueue(
                 engine.home,
                 update_id=update_id,
                 kind=command.kind,

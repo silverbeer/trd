@@ -21,10 +21,10 @@ Either way the privacy guard runs first, in trd, before anything leaves.
 """
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import httpx
-from sb_notify import Event, MessageFormat, NotifyStatus, notify
+from sb_notify import Action, Event, MessageFormat, NotifyStatus, notify
 from sb_notify.markup import to_text
 from sb_notify.sinks.base import DeliveryError, NotificationConfigError
 from sb_notify.sinks.telegram import TelegramSink
@@ -84,7 +84,13 @@ class TelegramNotifier:
         source = env if env is not None else dict(os.environ)
         self.config = source.get(CONFIG_ENV, "").strip() if routed else ""
 
-    def send(self, text: str, html: bool = False, kind: str | None = None) -> None:
+    def send(
+        self,
+        text: str,
+        html: bool = False,
+        kind: str | None = None,
+        actions: Sequence[Action] = (),
+    ) -> None:
         # Plain text by default: signal reasons carry %, em-dashes and
         # parentheses, and markup would reject the whole message on one
         # unmatched character. A dropped alert is worse than a missing bold.
@@ -93,6 +99,10 @@ class TelegramNotifier:
         # money is held is refused (SB-1421) — before anything leaves the machine.
         text = redact_firms(text)
         guard(text)
+        if actions and self.audience != PRIVATE:
+            # A button acts on the engine (SB-2326): only the owner's private
+            # chat may carry one, never a channel anybody else reads.
+            raise ValueError("buttons go on private messages only")
         event = Event(
             source=SOURCE,
             title=title_of(text, html),
@@ -100,6 +110,7 @@ class TelegramNotifier:
             message=text,
             message_format=MessageFormat.HTML if html else MessageFormat.TEXT,
             tags={"audience": self.audience},
+            actions=tuple(actions),
         )
         if self.config:
             self._route(event)
@@ -218,3 +229,40 @@ def alert_notifier_from_env(
                 "alerts go to TELEGRAM_CHAT_ID, the channel."
             )
     return TelegramNotifier(token, chat_id, audience=PRIVATE, kind=kind, env=source)
+
+
+# ------------------------------------------------- reactions and presses (SB-2326)
+
+# Telegram allows only emoji from its own reaction list; these two are on it
+# (✅ is not): https://core.telegram.org/bots/api#reactiontypeemoji
+WORKING = "👀"
+DONE = "👍"
+
+
+def _sink(token: str) -> TelegramSink:
+    return TelegramSink(transport=_TRANSPORT, token=token)
+
+
+def react(token: str, chat_id: str, message_id: int | str, emoji: str | None) -> None:
+    """Put `emoji` on a message in the owner's chat (None takes it off).
+
+    Raises NotifyError; a caller treats a reaction as a courtesy and logs it.
+    """
+    try:
+        _sink(token).react(str(chat_id), str(message_id), emoji)
+    except (DeliveryError, NotificationConfigError) as exc:
+        raise NotifyError(f"Telegram reaction failed ({exc}).") from None
+
+
+class PressAnswers:
+    """Answers a button press over sb-notify's Telegram sink: what
+    `sb_notify.receive_telegram` needs (it catches DeliveryError itself)."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def answer_press(self, press_ref: str, text: str | None = None) -> None:
+        _sink(self.token).answer_press(press_ref, text)
+
+    def settle_buttons(self, chat_id: str, message_ref: str, label: str) -> None:
+        _sink(self.token).settle_buttons(chat_id, message_ref, label)
