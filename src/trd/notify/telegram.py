@@ -18,21 +18,34 @@ Two ways out, decided per send:
   in deploy/notify.example.toml shows the split.
 
 Either way the privacy guard runs first, in trd, before anything leaves.
+
+SLACK MIRROR (SB-2327): with ``TRD_SLACK_CHANNEL_WEBHOOK`` set (a Slack
+incoming webhook) and no routing file, every CHANNEL message sent direct is
+also posted there, so the two apps can be compared side by side. A PRIVATE
+message is never mirrored, and a Slack failure is logged, never raised:
+Telegram stays the record.
 """
 
+import logging
 import os
 from collections.abc import Callable, Sequence
 
 import httpx
 from sb_notify import Action, Event, MessageFormat, NotifyStatus, notify
 from sb_notify.markup import to_text
-from sb_notify.sinks.base import DeliveryError, NotificationConfigError
+from sb_notify.sinks.base import (
+    DeliveryError,
+    InvalidDestinationError,
+    NotificationConfigError,
+)
+from sb_notify.sinks.slack import SlackSink
 from sb_notify.sinks.telegram import TelegramSink
 
 from trd.errors import NotifyError
 from trd.notify.privacy import guard, redact_firms
 
 CONFIG_ENV = "TRD_NOTIFY_CONFIG"
+SLACK_MIRROR_ENV = "TRD_SLACK_CHANNEL_WEBHOOK"
 SOURCE = "trd"
 CHANNEL = "channel"
 PRIVATE = "private"
@@ -42,6 +55,8 @@ TITLE_MAX = 120
 # What a live engine calls itself when nothing else is configured. Real money
 # reads differently from paper at a glance, and the label is the first thing read.
 LIVE_LABEL = "💵 live"
+
+log = logging.getLogger(__name__)
 
 # Tests swap this for an httpx.MockTransport: nothing here reaches the network.
 _TRANSPORT: httpx.BaseTransport | None = None
@@ -83,6 +98,11 @@ class TelegramNotifier:
         self.kind = kind
         source = env if env is not None else dict(os.environ)
         self.config = source.get(CONFIG_ENV, "").strip() if routed else ""
+        # Only a routed CHANNEL message is mirrored: a bot reply (routed=False)
+        # never went to the channel, and a private one is a call to action on
+        # real money that stays in the owner's chat.
+        mirror = routed and audience == CHANNEL and not self.config
+        self.slack_webhook = source.get(SLACK_MIRROR_ENV, "").strip() if mirror else ""
 
     def send(
         self,
@@ -116,6 +136,8 @@ class TelegramNotifier:
             self._route(event)
         else:
             self._direct(event)
+            if self.slack_webhook:
+                self._mirror(event)
 
     def _direct(self, event: Event) -> None:
         sink = TelegramSink(transport=_TRANSPORT, token=self.token)
@@ -125,6 +147,20 @@ class TelegramNotifier:
             # sb-notify's errors name the platform and HTTP status, never the
             # URL — the token is in it.
             raise NotifyError(f"Telegram rejected the message ({exc}).") from None
+
+    def _mirror(self, event: Event) -> None:
+        """The same message to Slack. Best effort: Telegram already has it."""
+        if event.tags.get("audience") != CHANNEL:
+            return
+        sink = SlackSink(transport=_TRANSPORT)
+        try:
+            # A direct send skips the router's check that this is a Slack
+            # webhook URL (the guard against posting anywhere else): run it here.
+            sink.validate_destination(self.slack_webhook)
+            sink.send_event(self.slack_webhook, event)
+        except (DeliveryError, NotificationConfigError, InvalidDestinationError) as exc:
+            # The error names the platform and status, never the webhook URL.
+            log.warning("Slack mirror failed (%s); Telegram delivered.", exc)
 
     def _route(self, event: Event) -> None:
         result = notify(event, config=self.config, dedupe=False)

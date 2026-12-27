@@ -297,4 +297,5 @@ def block_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_telegram_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """No routing file from the developer's shell, and no real Telegram."""
     monkeypatch.delenv("TRD_NOTIFY_CONFIG", raising=False)
+    monkeypatch.delenv("TRD_SLACK_CHANNEL_WEBHOOK", raising=False)
     block_telegram(monkeypatch)
