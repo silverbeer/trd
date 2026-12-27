@@ -294,6 +294,29 @@ kubectl logs -n trd job/"$JOB" -f
 You'll only get a Telegram message if that scan actually filled something. To
 prove the path end to end regardless, run the `curl` from step 3.
 
+### Slack mirror (optional, SB-2327)
+
+To read the channel in Slack as well, add a Slack incoming-webhook URL to the
+same secret. Every message the Telegram channel gets is then posted there too:
+fills, the daily report, the review. Calls to action on real money (approvals,
+nudges, the live report, the human brief) go to the private chat and are never
+mirrored. A Slack failure is logged and never stops the Telegram send.
+
+1. Create a Slack app (api.slack.com/apps), turn on Incoming Webhooks, and add a
+   webhook for the channel. The URL is a secret.
+2. Add it to the secret without echoing it:
+
+```bash
+read -rs HOOK && kubectl patch secret trd-engine-telegram -n trd \
+  -p "{\"stringData\":{\"TRD_SLACK_CHANNEL_WEBHOOK\":\"$HOOK\"}}" && unset HOOK
+kubectl rollout restart deployment/trd-engine-bot -n trd
+```
+
+Every CronJob reads the secret through `envFrom`, so the next run picks it up.
+A Mac job (the watchdog) needs `TRD_SLACK_CHANNEL_WEBHOOK` in its own env. To
+stop mirroring, remove the key. With `TRD_NOTIFY_CONFIG` set the routing file
+decides instead and the mirror stays off.
+
 ### Which engine sent it
 
 One secret feeds every engine, so a swing engine and a day engine push to the

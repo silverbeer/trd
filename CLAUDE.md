@@ -1397,7 +1397,9 @@ CSV import format (header required): `date,account,symbol,side,quantity,price[,f
   Slack, both, by kind. `private` (calls to action on real money) never goes to a shared
   channel; the privacy guard runs in trd first, either way. Bot replies to a command
   (`routed=False`) and the bot's own transport stay direct. sb-notify is a git-tag URL
-  dependency (it is not on PyPI). Tests swap `trd.notify.telegram._TRANSPORT`
+  dependency (it is not on PyPI). `TRD_SLACK_CHANNEL_WEBHOOK` (SB-2327, direct mode
+  only) also posts every routed CHANNEL message to a Slack webhook, best effort; private
+  messages and bot replies are never mirrored. Tests swap `trd.notify.telegram._TRANSPORT`
   (`tests.conftest.capture_telegram` / `block_telegram`); an autouse fixture blocks it.
 - The Telegram command bot ([src/trd/notify/bot.py](src/trd/notify/bot.py)) **never opens the database**. DuckDB is single-writer and the bot is resident while a scan is not, so a connection held there would lock out a scan — putting a chat feature in the trading path. Reads answer from the snapshots the scan publishes (`status.json`, `report.json`, `status.txt`); writes go to a queue of JSON files under `TRD_HOME/commands/` that `trd engine apply-queue` drains inside the scan's process. Queue files are named by Telegram's `update_id` so replay order is the order typed and a redelivered update is recognised, not reapplied. Authorization is a numeric-user-id allowlist checked before anything reads the message text.
 - Static reference data (curated universe, FOMC/macro calendar) lives in [src/trd/data](src/trd/data) as plain Python — no YAML dep. `SundayPrepService` is pure (provider + data, no DuckDB); its briefing narrative is deterministic templates, leaving a seam for a future `--ai` pass.
