@@ -1177,6 +1177,14 @@ trd bot serve [--passes N]            # Telegram command bot: /add SYM [engines]
                                       # /dots (SB-2302): green dots from dots.json
                                       # /target SYM N, /run SYM [off] (SB-2196): applied as
                                       # 'human target' / 'human run'
+                                      # BUTTONS (SB-2326, sb-notify Event.actions): private
+                                      # messages only. [🏃 Let SYM run] on a human sell's
+                                      # approval + nudges = /run SYM; [🟢 Dots][💵 Live] on
+                                      # the brief. Presses arrive as callback_query on the
+                                      # same poller; sb-notify receive_telegram checks the
+                                      # allowlist, then the handler queues what typing would.
+                                      # A queued typed command gets 👀, applied 👍 (queue
+                                      # file message_id). No button buys
 trd bot check                         # validate the bot's config without taking the poll slot
 trd engine reconcile broker.json [--account NAME] [--compare-cash]
                                       # diff a broker snapshot against what trd believes it holds:

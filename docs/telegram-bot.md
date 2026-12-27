@@ -138,6 +138,29 @@ without it.
 - **Too old is refused.** A command that waited over 30 minutes in the queue is
   never placed late. Send it again.
 
+## Buttons and reactions (SB-2326)
+
+Some private messages carry buttons. A press does exactly what typing the
+command would, through the same queue:
+
+| Button | Where | Same as |
+|---|---|---|
+| 🏃 Let SYM run | a human target/exit sell waiting for your approval, and its nudges | `/run SYM` |
+| 🟢 Dots · 💵 Live | the post-close human brief | `/dots` · `/live` |
+
+- A press is checked against `TRD_BOT_ALLOWED_USER_IDS` before anything runs.
+  Someone else's press is answered "Not allowed." and queues nothing.
+- Once 🏃 has queued, its buttons turn into one that says so, so it cannot be
+  pressed twice. The read buttons stay.
+- Letting a pick run does not cancel a sell already waiting in the broker app:
+  decline it there too.
+- No button buys. A buy stays typed (`/buy`) and approved in the broker app.
+- A command you type that gets queued is marked 👀; when the engine applies it,
+  👍. A read (`/status`, `/live`) gets no reaction.
+
+Buttons go on private messages only: `TelegramNotifier.send` refuses them on
+the channel.
+
 ## What it deliberately will not do
 
 Paper engines take no orders from chat: entries and exits stay with the rules.

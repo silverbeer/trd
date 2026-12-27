@@ -93,6 +93,9 @@ class QueuedCommand(BaseModel):
     info: InstrumentInfo | None = None
     # A setting's new value, as typed (SB-2193). Commands about a symbol leave it None.
     value: str | None = None
+    # The chat message it was typed in, so the drain can mark it 👍 once
+    # applied (SB-2326). None for a button press, and for older queue files.
+    message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,7 @@ def enqueue(
     now: datetime | None = None,
     info: InstrumentInfo | None = None,
     value: str | None = None,
+    message_id: int | None = None,
 ) -> Path:
     """Write one intent for `home`'s engine to apply. Atomic: tmp then rename, so
     a scan reading the directory mid-write never sees a half-written file."""
@@ -137,6 +141,7 @@ def enqueue(
         queued_at=now or datetime.now(),
         info=info,
         value=value,
+        message_id=message_id,
     )
     path = directory / f"{update_id:020d}.json"
     tmp = path.with_suffix(".tmp")
