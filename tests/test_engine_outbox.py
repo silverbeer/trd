@@ -321,7 +321,8 @@ def test_an_acked_approval_resolves_from_the_fill_snapshot(engine, outbox, conn,
     # The fill pushes against the price the scan saw.
     (message,) = fill_messages(result, LIVE_LABEL)
     slip = (D("101.25") - intent.ref_price) / intent.ref_price * 100
-    assert message.startswith(f"[💵 live] filled BUY AAA {intent.quantity.normalize():f} @ 101.25")
+    qty = f"{intent.quantity.normalize():f}"
+    assert message.startswith(f"[💵 live] 🛒 filled BUY AAA {qty} @ 101.25")
     assert f"scan saw {float(intent.ref_price):,.2f}, {float(slip):+.2f}%" in message
 
     # A late ack after the fill is the same answer, already recorded.
@@ -424,7 +425,7 @@ def _fill(side: Side, price: str, status=IntentStatus.FILLED, note=None) -> Appl
 def test_fill_message_for_a_buy():
     result = FillIngestResult(account="b", at=NOW, applied=[_fill(Side.BUY, "288.40")])
     assert fill_messages(result, LIVE_LABEL) == [
-        "[💵 live] filled BUY XYZ 0.069 @ 288.40 (scan saw 288.10, +0.10%)"
+        "[💵 live] 🛒 filled BUY XYZ 0.069 @ 288.40 (scan saw 288.10, +0.10%)"
     ]
 
 
@@ -442,9 +443,11 @@ def test_fill_message_for_a_sell_carries_realized_pnl_and_r():
         account="b", at=NOW, applied=[_fill(Side.SELL, "287.00")], closed=[closed]
     )
     (text,) = fill_messages(result, LIVE_LABEL)
+    # The verdict first (SB-2336): red, dollars, return on cost, R.
+    # cost = 0.069 x 287.00 + 1.23 = 21.033 -> -1.23 / 21.033 = -5.8%
     assert text.splitlines() == [
-        "[💵 live] filled SELL XYZ 0.069 @ 287.00 (scan saw 288.10, -0.38%)",
-        "realized -1.23 (-0.45R)",
+        "[💵 live] 🔴 SOLD XYZ -$1.23 · -5.8% · -0.45R",
+        "filled SELL XYZ 0.069 @ 287.00 (scan saw 288.10, -0.38%)",
     ]
 
 
@@ -662,7 +665,7 @@ def test_engine_fills_notify_splits_channel_and_alerts(
     assert out.exit_code == 0, out.output
     (fill,) = _no_telegram
     assert fill["chat_id"] == "-100"
-    assert fill["text"] == "[💵 live] filled BUY AAA 1.5 @ 100.40 (scan saw 288.10, -65.15%)"
+    assert fill["text"] == "[💵 live] 🛒 filled BUY AAA 1.5 @ 100.40 (scan saw 288.10, -65.15%)"
 
     _no_telegram.clear()
     snapshot.write_text(json.dumps({"orders": [unmatched_sell]}))

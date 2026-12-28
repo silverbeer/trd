@@ -107,56 +107,54 @@ def test_a_quiet_scan_still_emits_its_summary():
 
 def test_open_message_names_the_trade_and_the_why():
     text = open_message(OPEN_FILL)
-    assert "BUY GOOGL" in text
+    # 🛒, never green: green means money made (SB-2336).
+    assert text.startswith("🛒 BUY GOOGL · $979.68")
     assert "3 sh @ 326.56" in text
     # The registry's display name, not the dict key it is stored under.
     assert "Pullback" in text
     assert "pullback" not in text
     # Labelled, so "why is this on" is answered rather than implied.
-    assert "Why we bought" in text
-    assert "Trigger: RSI bottomed" in text
+    assert "📈 Why: RSI bottomed" in text
 
 
 def test_a_close_answers_both_why_questions_separately():
     """They have different answers and a reader wants one or the other: what put
     this trade on, and what took it off."""
     text = close_message(CLOSE_FILL)
-    assert "Why we bought" in text
-    assert "Strategy: Pullback" in text
-    assert "Why we exited" in text
-    assert "Rule: Stop Loss" in text
-    assert "Trigger: hit the stop at 303.90" in text
-    # The two sections are ordered bought-then-exited, matching the trade.
-    assert text.index("Why we bought") < text.index("Why we exited")
+    assert "📈 Bought · Pullback: RSI bottomed at 31" in text
+    assert "📤 Sold · Stop Loss: hit the stop at 303.90" in text
+    # Ordered bought-then-sold, matching the trade.
+    assert text.index("📈 Bought") < text.index("📤 Sold")
 
 
 def test_close_message_leads_with_the_outcome():
     """ "SELL" is true of every exit and says nothing. The outcome is what a reader
     is scanning for."""
     text = close_message(CLOSE_FILL)
-    assert "GOOGL — STOPPED OUT" in text
-    assert "-79.68" in text
-    assert "-1.05R" in text
+    head, story = text.splitlines()[:2]
+    # Red or green, and by how much, in the first line (SB-2336):
+    # dollars, return on the entry (300 / 326.56 - 1 = -8.1%), R.
+    assert head == "🔴 GOOGL -$79.68 · -8.1% · -1.05R"
+    assert story == "STOPPED OUT · held 2h 14m · 326.56 → 300.00"
 
 
 def test_close_message_carries_the_whole_trade():
     text = close_message(CLOSE_FILL)
     assert "Entry: 326.56" in text
     assert "Exit: 300.00" in text
-    assert "Held: 2h 14m" in text
-    assert "Stop: 303.90" in text
-    assert "Risk: 22.66/share" in text
-    assert "Target: 371.88" in text
-    assert "Trigger: RSI bottomed" in text
+    assert "held 2h 14m" in text
+    assert "Plan: stop 303.90 · target 371.88" in text
+    assert "Risk: 22.66/share · 1R 67.98" in text
+    assert "RSI bottomed" in text
 
 
 def test_planned_1r_and_realized_r_are_not_conflated():
     """One is what was put at risk, the other what came back in those units.
     Reading them as the same number is how a losing rule looks fine."""
     text = close_message(CLOSE_FILL)
-    assert "1R: 67.98" in text  # planned, in dollars
-    assert "(-1.05R)" in text  # realized, in R
-    assert "1R: -1.05" not in text
+    assert "1R 67.98" in text  # planned, in dollars
+    assert "· -1.05R" in text.splitlines()[0]  # realized, in R
+    assert "1R -1.05" not in text
 
 
 def test_a_stop_out_separates_the_trigger_from_the_fill():
@@ -188,8 +186,9 @@ def test_an_entry_states_what_it_risks_before_it_risks_it():
     )
     text = open_message(fill)
     assert "BUY GOOGL" in text
-    assert "Stop: 303.90" in text
-    assert "1R: 67.98" in text
+    # As distances from the price, so "how far to the stop" is read, not worked out.
+    assert "🛑 Stop 303.90 (-6.9%) · 🎯 Target 371.88 (+13.9%)" in text
+    assert "Risk 22.66/share · 1R 67.98" in text
 
 
 def test_a_fill_with_no_lifecycle_still_renders():
@@ -203,8 +202,9 @@ def test_a_fill_with_no_lifecycle_still_renders():
         rule="time",
     )
     text = close_message(bare)
-    assert "AAA — TIME EXIT" in text
-    assert "—" not in text.replace("AAA — TIME EXIT", "")  # no dash-padded rows
+    # No P&L known: white, not a colour that claims a result.
+    assert text.splitlines()[:2] == ["⚪ AAA", "TIME EXIT"]
+    assert "—" not in text  # no dash-padded rows
 
 
 def test_only_fills_are_pushed():
@@ -220,7 +220,7 @@ def test_closes_are_reported_before_opens():
     messages = scan_messages(_result(opened=[OPEN_FILL], closed=[CLOSE_FILL]))
     assert len(messages) == 2
     assert messages[0].startswith("🔴")  # the loss closed
-    assert messages[1].startswith("🟢")
+    assert messages[1].startswith("🛒")
 
 
 # -------------------------------------------------------------- engine label
@@ -400,7 +400,7 @@ def test_a_multi_day_hold_shows_both_dates():
     text = close_message(swing)
     assert "Entry: 326.56 · Aug 11, 10:00" in text
     assert "Exit: 300.00 · Aug 20, 09:31" in text
-    assert "Held: 8d 23h" in text
+    assert "held 8d 23h" in text
 
 
 def test_a_same_session_trade_does_not_repeat_the_date():
@@ -437,3 +437,24 @@ def test_the_example_routing_file_keeps_private_messages_private():
     assert sinks("private") == ("telegram-private",)
     assert sinks("private", "trd.prep") == ("telegram-private",)
     assert sinks("channel", "trd.fill") == ("telegram-channel",)
+
+
+def test_a_win_is_green_with_its_dollars_percent_and_r():
+    """SB-2336: the first line says green or red and by how much."""
+    win = CLOSE_FILL.model_copy(
+        update={
+            "rule": "target",
+            "price": Decimal("371.88"),
+            "pnl": Decimal("135.96"),
+            "r_multiple": Decimal("2.00"),
+            "trigger_price": None,
+        }
+    )
+    head, story = close_message(win, "swing").splitlines()[:2]
+    assert head == "[swing] 🟢 GOOGL +$135.96 · +13.9% · +2.00R"
+    assert story.startswith("TARGET HIT · held 2h 14m")
+
+
+def test_a_flat_exit_is_white():
+    flat = CLOSE_FILL.model_copy(update={"price": Decimal("326.56"), "pnl": Decimal("0")})
+    assert close_message(flat).startswith("⚪ GOOGL +$0.00 · +0.0%")

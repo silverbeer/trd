@@ -155,70 +155,119 @@ def _section(title: str, rows: list[tuple[str, str | None]]) -> list[str]:
     return ["", title, *[f"{k}: {v}" for k, v in present]]
 
 
+def _win_dot(pnl: float | None) -> str:
+    """Green made money, red lost it, white neither (or unknown). Colour means
+    the RESULT and nothing else, so a buy never wears green (SB-2336)."""
+    if pnl is None or abs(pnl) < 0.005:
+        return "⚪"
+    return "🟢" if pnl > 0 else "🔴"
+
+
+def _move(value: float) -> str:
+    return f"{value:+.1f}%"
+
+
+def _result_line(pnl: float | None, pct: float | None, r: float | None) -> str:
+    """ "+9.14 · +8.4% · +0.83R": dollars, return on what was paid, and R."""
+    parts = []
+    if pnl is not None:
+        parts.append(f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}")
+    if pct is not None:
+        parts.append(_move(pct))
+    if r is not None:
+        parts.append(f"{r:+.2f}R")
+    return " · ".join(parts)
+
+
 def open_message(fill: ScanFill, label: str | None = None) -> str:
+    """A buy: what, how much, why, and where it is wrong and right (SB-2336).
+
+    Line one is the trade, line two the plan as distances from the price, so
+    "how far to the stop" is read, not worked out."""
+    cost = fill.price * fill.quantity
     lines = [
-        f"{_tag(label)}🟢 BUY {fill.symbol} — {_strategy_name(fill.strategy)}",
-        f"{fill.quantity:g} sh @ {_money(fill.price)}",
+        f"{_tag(label)}🛒 BUY {fill.symbol} · ${_money(cost)}",
+        f"{fill.quantity:g} sh @ {_money(fill.price)} · {_strategy_name(fill.strategy)}",
     ]
-    # The question a buy alert has to answer. Labelled, not left as a bare line
-    # under the price, because "why is this on" is what a reader is looking for.
-    lines += _section("Why we bought", [("Trigger", fill.reason)])
-    # What this trade risks, stated before it risks it.
-    lines += _section(
-        "Risk",
-        [
-            ("Stop", _money(fill.stop_price) if fill.stop_price is not None else None),
-            ("Target", _money(fill.target_price) if fill.target_price is not None else None),
-            (
-                "Risk",
-                f"{_money(fill.risk_per_share)}/share" if fill.risk_per_share is not None else None,
-            ),
-            ("1R", _money(fill.planned_1r) if fill.planned_1r is not None else None),
-        ],
-    )
+    plan = []
+    if fill.stop_price is not None and fill.price:
+        plan.append(
+            f"🛑 Stop {_money(fill.stop_price)} "
+            f"({_move(float((fill.stop_price / fill.price - 1) * 100))})"
+        )
+    if fill.target_price is not None and fill.price:
+        plan.append(
+            f"🎯 Target {_money(fill.target_price)} "
+            f"({_move(float((fill.target_price / fill.price - 1) * 100))})"
+        )
+    if plan:
+        lines.append(" · ".join(plan))
+    # The question a buy alert has to answer, on one line.
+    lines += ["", f"📈 Why: {fill.reason}"]
+    risk = []
+    if fill.risk_per_share is not None:
+        risk.append(f"{_money(fill.risk_per_share)}/share")
+    if fill.planned_1r is not None:
+        risk.append(f"1R {_money(fill.planned_1r)}")
+    if risk:
+        lines.append("Risk " + " · ".join(risk))
     return "\n".join(lines)
 
 
+_OUTCOMES = {
+    "stop": "STOPPED OUT",
+    "trail": "TRAILED OUT",
+    "target": "TARGET HIT",
+    "time": "TIME EXIT",
+    "indicator": "THESIS BROKEN",
+    "session_close": "FLAT AT THE BELL",
+    "manual": "CLOSED BY HAND",
+    "rotate": "ROTATED OUT",
+}
+
+
 def _headline(fill: ScanFill, label: str | None) -> str:
-    """Name the outcome, not just the side. "STOPPED OUT" is the thing a reader
-    is actually scanning for; SELL is true of every exit and says nothing."""
+    """The verdict first: green or red, by how much, in dollars, percent and R
+    (SB-2336). "STOPPED OUT" follows on the next line; SELL says nothing."""
     pnl = float(fill.pnl) if fill.pnl is not None else None
-    verdict = "🔴" if (pnl is not None and pnl < 0) else "🟦"
-    outcome = {
-        "stop": "STOPPED OUT",
-        "trail": "TRAILED OUT",
-        "target": "TARGET HIT",
-        "time": "TIME EXIT",
-        "indicator": "THESIS BROKEN",
-        "session_close": "FLAT AT THE BELL",
-        "manual": "CLOSED BY HAND",
-        "rotate": "ROTATED OUT",
-    }.get(fill.rule or "", "CLOSED")
-    return f"{_tag(label)}{verdict} {fill.symbol} — {outcome}"
+    r = float(fill.r_multiple) if fill.r_multiple is not None else None
+    pct = None
+    if fill.entry_price:
+        pct = float((fill.price / fill.entry_price - 1) * 100)
+    result = _result_line(pnl, pct, r)
+    head = f"{_tag(label)}{_win_dot(pnl)} {fill.symbol}"
+    return f"{head} {result}" if result else head
 
 
 def close_message(fill: ScanFill, label: str | None = None) -> str:
-    pnl = float(fill.pnl) if fill.pnl is not None else None
-    r = float(fill.r_multiple) if fill.r_multiple is not None else None
-    # None, not "—", when there is no P&L to state: `_section` drops a missing row
-    # entirely, and a dash-padded line reads as broken rather than inapplicable.
-    result = None
-    if pnl is not None:
-        result = _signed(pnl)
-        if r is not None:
-            # Realized R, next to the planned 1R above it. The two are deliberately
-            # adjacent and deliberately labelled differently: one is what was put
-            # at risk, the other what came back in those units.
-            result += f" ({r:+.2f}R)"
-
+    """An exit, read top down: the result, how it ended, why in and why out, and
+    the numbers last for whoever wants them (SB-2336)."""
     same_session = (
         fill.opened_at is not None
         and fill.closed_at is not None
         and fill.opened_at.date() == fill.closed_at.date()
     )
-    lines = [_headline(fill, label)]
+    outcome = _OUTCOMES.get(fill.rule or "", "CLOSED")
+    story = [outcome]
+    held = _duration(fill.held_for)
+    if held:
+        story.append(f"held {held}")
+    if fill.entry_price is not None:
+        story.append(f"{_money(fill.entry_price)} → {_money(fill.price)}")
+    lines = [_headline(fill, label), " · ".join(story), ""]
+    # Two questions with different answers, one line each: what put this trade
+    # on, and what took it off. The rule's display name leads its own words.
+    lines.append(
+        f"📈 Bought · {_strategy_name(fill.strategy)}" + (f": {fill.setup}" if fill.setup else "")
+    )
+    lines.append(f"📤 Sold · {_rule_name(fill.rule) or 'exit'}: {fill.reason}")
+
+    def pair(*rows: tuple[str, str | None]) -> str | None:
+        shown = [f"{k} {v}".strip() for k, v in rows if v is not None]
+        return " · ".join(shown) if shown else None
+
     lines += _section(
-        "Trade",
+        "Details",
         [
             (
                 "Entry",
@@ -228,36 +277,29 @@ def close_message(fill: ScanFill, label: str | None = None) -> str:
             ),
             ("Exit", _leg(fill.price, fill.closed_at, same_session)),
             ("Size", f"{fill.quantity:g} sh ({_money(fill.price * fill.quantity)})"),
-            ("Held", _duration(fill.held_for)),
-        ],
-    )
-    lines += _section(
-        "Risk",
-        [
-            ("Stop", _money(fill.stop_price) if fill.stop_price is not None else None),
+            (
+                "Plan",
+                pair(
+                    ("stop", _money(fill.stop_price) if fill.stop_price is not None else None),
+                    (
+                        "target",
+                        _money(fill.target_price) if fill.target_price is not None else None,
+                    ),
+                ),
+            ),
+            # Planned 1R in dollars: the unit the headline's realized R is in.
             (
                 "Risk",
-                f"{_money(fill.risk_per_share)}/share" if fill.risk_per_share is not None else None,
+                pair(
+                    (
+                        "",
+                        f"{_money(fill.risk_per_share)}/share"
+                        if fill.risk_per_share is not None
+                        else None,
+                    ),
+                    ("1R", _money(fill.planned_1r) if fill.planned_1r is not None else None),
+                ),
             ),
-            ("1R", _money(fill.planned_1r) if fill.planned_1r is not None else None),
-            ("Target", _money(fill.target_price) if fill.target_price is not None else None),
-            ("P&L", result),
-        ],
-    )
-    # Two questions, asked separately because they have different answers and a
-    # reader wants one or the other: what put this trade on, and what took it off.
-    lines += _section(
-        "Why we bought",
-        [
-            ("Strategy", _strategy_name(fill.strategy)),
-            ("Trigger", fill.setup),
-        ],
-    )
-    lines += _section(
-        "Why we exited",
-        [
-            ("Rule", _rule_name(fill.rule)),
-            ("Trigger", fill.reason),
         ],
     )
     # Only when a rule named a level. An indicator or time exit has no intended
@@ -267,8 +309,7 @@ def close_message(fill: ScanFill, label: str | None = None) -> str:
         "Execution",
         [
             # "Level", not "Triggered": the exit section above already uses
-            # "Trigger" for the rule's own words, and the same word meaning a
-            # sentence there and a price here is how a reader misreads both.
+            # "Trigger" for the rule's own words.
             ("Level", _money(fill.trigger_price) if fill.trigger_price is not None else None),
             ("Fill", _money(fill.price) if fill.trigger_price is not None else None),
             (
@@ -467,20 +508,25 @@ def fill_messages(result: FillIngestResult, label: str | None = None) -> list[st
         if applied.to_status != IntentStatus.FILLED or applied.price is None:
             continue
         line = (
-            f"{_tag(label)}filled {applied.side.value.upper()} {applied.symbol} "
+            f"filled {applied.side.value.upper()} {applied.symbol} "
             f"{_shares(applied.quantity)} @ {_money(applied.price)}"
         )
         if applied.ref_price:
             slip = (applied.price - applied.ref_price) / applied.ref_price * 100
             line += f" (scan saw {_money(applied.ref_price)}, {float(slip):+.2f}%)"
-        lines = [line]
         sold = booked.get(applied.position_id) if applied.side == Side.SELL else None
         if sold is not None and sold.pnl is not None:
-            realized = f"realized {_signed(sold.pnl)}"
-            if sold.r_multiple is not None:
-                realized += f" ({float(sold.r_multiple):+.2f}R)"
-            lines.append(realized)
-        out.append("\n".join(lines))
+            # The verdict first (SB-2336): green or red and by how much. The
+            # return is on what was paid: proceeds minus the P&L.
+            pnl = float(sold.pnl)
+            cost = float(applied.price * applied.quantity) - pnl
+            pct = pnl / cost * 100 if cost > 0 else None
+            r = float(sold.r_multiple) if sold.r_multiple is not None else None
+            head = f"{_tag(label)}{_win_dot(pnl)} SOLD {applied.symbol} "
+            out.append(head + _result_line(pnl, pct, r) + "\n" + line)
+            continue
+        icon = "🛒 " if applied.side == Side.BUY else ""
+        out.append(f"{_tag(label)}{icon}{line}")
     return out
 
 
