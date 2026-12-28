@@ -2567,7 +2567,8 @@ def test_the_rotate_event_and_the_telegram_close(engine, provider, conn, monkeyp
 
     (fill,) = result.closed
     text = close_message(fill, "swing")
-    assert "COLD — ROTATED OUT" in text.splitlines()[0]
+    assert "COLD" in text.splitlines()[0]
+    assert text.splitlines()[1].startswith("ROTATED OUT")
     assert "Rotation" in text  # the rule's display name, not the raw key
     assert "for HOT (score 0.90 vs entry 0.50)" in text
     # The close is told before the entry it made room for.
