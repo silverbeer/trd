@@ -611,6 +611,18 @@ trd engine human study [--horizon N] [--samples K] [--seed N] [--json]
                                       # vs above +0.077R ±0.064 — the 4-year average is not
                                       # selective. Live home (2y, 1,044 firings): +0.076R ±0.082,
                                       # halves disagree. The brief prints this result on itself
+trd engine market [--date ISO] [--json]
+                                      # the market at the close in 3-5 lines (SB-2340,
+                                      # services/market_read.py): S&P 500 trend (UPTREND = close >
+                                      # 50-day >= 200-day, PULLBACK = under the 50 above the 200,
+                                      # RECOVERING = over the 50, 50 under 200, DOWNTREND = under
+                                      # the 200), % vs each average and off the high; VIX level
+                                      # (calm < 15, normal < 20, nervous < 30, fearful) + 5-session
+                                      # change; breadth = % of the universe above its 50-day
+                                      # (broad >= 60, narrow < 40) + % up today, names with no bar
+                                      # that session left out; at 5%+ off the high, the human
+                                      # brief's bounce signals that are on. Describes, never
+                                      # predicts. Stored bars, read-only, no network
 trd engine signals [-n 25] [-s KEY]   # every signal fired, taken or passed over, with its reason
 trd engine report                     # per-strategy scorecard: win%, avg win/loss, expectancy in R
                                       # (manual closes excluded — the owner's call, not the rule's)
@@ -743,6 +755,12 @@ trd engine review-pack [--date ISO] [--engines ...] [--window 30] [--json]
                                       # A document, not a set of queries: an agent is only
                                       # reproducible if its input is
 trd engine review [--date ISO] [--engines ...] [--window 30] [--snapshot] [--ai] [--model M] [--notify] [--json]
+                                      # --notify (SB-2340) sends a SHORT close digest, not the
+                                      # review: 'trd engine market' lines first (from the live
+                                      # home when covered, else the first engine), then each
+                                      # engine's W/L + P&L today and ONE finding (the model's first
+                                      # FINDING, else the arithmetic's first non-hypothesis, else
+                                      # "nothing conclusive"). Full review: terminal / --json
                                       # every closed trade first, in two plain sentences: what the
                                       # BUY found (graded on MFE — the move the rule was hunting
                                       # either showed up or did not) and what the EXIT kept (graded

@@ -585,8 +585,12 @@ def test_cli_notify_sends_the_review_when_the_session_traded(
     )
     assert result.exit_code == 0, result.output
     assert len(sent) == 1
-    assert sent[0].startswith("🔍 trd review")
-    assert "ARITHMETIC" in sent[0]
+    # SB-2340: the notification is the short close digest, market first; the
+    # full review stays in the terminal.
+    assert sent[0].startswith("📊 Close ·")
+    assert "🔍 Engines today" in sent[0]
+    assert "ARITHMETIC" not in sent[0]
+    assert sent[0].endswith("More: trd engine review")
 
 
 # --------------------------------------------------- the trade told in English

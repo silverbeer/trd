@@ -60,6 +60,7 @@ from trd.services.human_brief import GreenDots, HumanBrief, WeekendDots
 from trd.services.ira_compare import AccountResult, CompareReport, WindowResult
 from trd.services.live_now import LiveNow, NowPosition, Sleeve
 from trd.services.live_report import LivePosition, LiveReport
+from trd.services.market_read import TREND_MEANING, MarketRead
 from trd.services.record import BY_HAND, ENGINE, HUMAN, Tally, WinLoss
 from trd.services.review import EnginePack, ReviewResult
 from trd.services.streaks import MomentKind, StreakMoment
@@ -1526,6 +1527,92 @@ def review_message(result: ReviewResult, packs: list[EnginePack], judged: Any | 
             + "\n… cut; the rest is in trd engine review"
         )
     return text
+
+
+# ------------------------------------------------------- nightly close (SB-2340)
+
+_TREND_ICON = {"UPTREND": "🟢", "RECOVERING": "🟡", "PULLBACK": "🟡", "DOWNTREND": "🔴"}
+_VIX_ICON = {"calm": "😌", "normal": "😐", "nervous": "😟", "fearful": "😱"}
+_BREADTH_ICON = {"broad": "📈", "mixed": "↔️", "narrow": "📉"}
+DIGEST_FINDING_CHARS = 220
+
+
+def _one(value: Decimal | None, signed: bool = True) -> str:
+    if value is None:
+        return "—"
+    return f"{value:+.1f}" if signed else f"{value:.1f}"
+
+
+def market_read_lines(read: MarketRead) -> list[str]:
+    """The market at the close in three or four lines. Every word is a fixed
+    threshold on a number printed beside it; none of it is a forecast."""
+    if read.as_of is None or read.spy_close is None:
+        return ["📊 Market: no S&P 500 bars stored"]
+    lines = []
+    trend = read.trend or "TREND UNKNOWN"
+    day = f" {read.spy_day_pct:+.2f}%" if read.spy_day_pct is not None else ""
+    lines.append(
+        f"{_TREND_ICON.get(read.trend or '', '⚪')} S&P 500 {trend} · {read.spy_close:.2f}{day}"
+    )
+    where = [f"50-day {_one(read.spy_vs_50_pct)}%", f"200-day {_one(read.spy_vs_200_pct)}%"]
+    if read.spy_off_high_pct is not None:
+        where.append(f"{abs(read.spy_off_high_pct):.1f}% off the high")
+    meaning = TREND_MEANING.get(read.trend or "")
+    lines.append(f"   {meaning + ': ' if meaning else ''}{' · '.join(where)}")
+    if read.vix is not None and read.vix_mood is not None:
+        change = f" · {_one(read.vix_change)} in 5 days" if read.vix_change is not None else ""
+        lines.append(
+            f"{_VIX_ICON[read.vix_mood]} VIX {_one(read.vix, signed=False)} {read.vix_mood}{change}"
+        )
+    if read.breadth is not None:
+        lines.append(
+            f"{_BREADTH_ICON[read.breadth]} Breadth {read.breadth}: {read.above_50_pct}% of "
+            f"{read.names} names above their 50-day · {read.up_today_pct}% up today"
+        )
+    if read.pulled_back:
+        on = f": {', '.join(read.bounce_on)}" if read.bounce_on else ""
+        lines.append(f"🔎 Bounce signals {len(read.bounce_on)} of {read.bounce_known} on{on}")
+    return lines
+
+
+def _digest_finding(result: ReviewResult, judged: Any | None) -> str:
+    """The one finding worth a line: the model's first FINDING, else the
+    arithmetic's first non-hypothesis, else the honest 'nothing conclusive'."""
+    if judged is not None:
+        for finding in judged.review.findings:
+            if not finding.hypothesis:
+                return f"⚠ {_clip(finding.headline, DIGEST_FINDING_CHARS)} (n={finding.trades})"
+    for finding in result.findings:
+        if not finding.hypothesis:
+            return f"⚠ {_clip(finding.headline, DIGEST_FINDING_CHARS)} (n={finding.n})"
+    return "Nothing conclusive in the review today."
+
+
+def close_digest_message(
+    result: ReviewResult,
+    packs: list[EnginePack],
+    judged: Any | None = None,
+    market: MarketRead | None = None,
+) -> str:
+    """The nightly message (SB-2340): the market first, the engines second, in
+    under a dozen lines. The full review stays in 'trd engine review'."""
+    lines = [f"📊 Close · {result.on:%a %b %-d}"]
+    if market is not None:
+        lines += ["", *market_read_lines(market)]
+    parts = []
+    for pack in packs:
+        closed = [t for t in pack.trades if t.pnl is not None]
+        if not closed:
+            parts.append(f"{pack.engine} no closes")
+            continue
+        won = sum(1 for t in closed if t.pnl is not None and t.pnl > 0)
+        parts.append(
+            f"{pack.engine} {won}W {len(closed) - won}L {_signed(pack.day.realized_today)}"
+        )
+    lines += ["", "🔍 Engines today", " · ".join(parts) or "no engine read"]
+    lines.append(_digest_finding(result, judged))
+    lines.append("More: trd engine review")
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------ allocation plan
