@@ -136,6 +136,7 @@ from trd.notify.messages import (
     alloc_report_message,
     approval_message,
     cash_alert_message,
+    close_digest_message,
     close_message,
     daily_report_message,
     exit_waiting_message,
@@ -149,8 +150,8 @@ from trd.notify.messages import (
     ira_compare_message,
     live_now_message,
     live_report_message,
+    market_read_lines,
     rejected_exit_message,
-    review_message,
     streak_message,
     sunday_prep_message,
     weekend_dots_message,
@@ -241,6 +242,7 @@ from trd.services.ira_compare import IraCompareService
 from trd.services.laggard import SELL_COST_PCT, LaggardService
 from trd.services.live_now import live_now
 from trd.services.live_report import live_report
+from trd.services.market_read import MarketRead
 from trd.services.outcomes import OutcomeService
 from trd.services.plan import PlanStatus
 from trd.services.record import win_loss
@@ -3867,10 +3869,74 @@ def engine_review(
         for renderable in ai_review_renderables(judged):
             console.print(renderable, markup=True, highlight=False)
     if notify:
-        _notify_review(result, packs, judged, on)
+        _notify_review(result, packs, judged, on, _close_market_read(engines, on))
 
 
-def _notify_review(result: ReviewResult, packs: list[EnginePack], judged: Any, on: date) -> None:
+def _market_read_at(db_path: Path, on: date) -> MarketRead:
+    """The market read off one home's stored bars, on a read-only connection."""
+    if not db_path.exists():
+        raise TrdError(f"No database at {db_path}. Run 'trd init' first.")
+    conn = connect_read_only(db_path)
+    try:
+        return HumanBriefService(EngineService(conn, YFinanceProvider())).market_read(on)
+    finally:
+        conn.close()
+
+
+def _close_market_read(engines: str | None, on: date) -> MarketRead | None:
+    """The nightly message's market read (SB-2340), from the live home when the
+    review covers one (its universe is the widest and its bars the ones real
+    money trades on), else the first engine. A failure costs the market lines,
+    never the review."""
+    targets = _report_targets(engines)
+    if not targets:
+        return None
+    _, home = next(((n, h) for n, h in targets if n == "live"), targets[0])
+    try:
+        return _market_read_at(home / "trd.duckdb", on)
+    except (TrdError, duckdb.Error) as exc:
+        err_console.print(f"[yellow]warning:[/yellow] market read skipped: {exc}")
+        return None
+
+
+@engine_app.command("market")
+def engine_market(
+    date_str: Annotated[
+        str | None,
+        typer.Option("--date", "-d", help="Read up to this session (YYYY-MM-DD). Default: today."),
+    ] = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """The market at the close, in a few lines (SB-2340): the S&P 500's trend
+    against its 50- and 200-day, how far it is off its high, the VIX and its
+    5-day change, breadth over this engine's universe, and the bounce signals
+    when the market is pulled back.
+
+    A description, never a forecast: each word is a fixed threshold on a number
+    printed beside it. Stored bars only — READ-ONLY connection, no network. The
+    nightly review's --notify leads with it.
+    """
+    _use_json(as_json)
+    on = (_parse_date(date_str) or datetime.now()).date()
+    try:
+        read = _market_read_at(get_settings().db_path, on)
+    except TrdError as exc:
+        _fail(exc)
+        return
+    if as_json:
+        _emit_json(read)
+        return
+    for line in market_read_lines(read):
+        console.print(line, markup=False, highlight=False)
+
+
+def _notify_review(
+    result: ReviewResult,
+    packs: list[EnginePack],
+    judged: Any,
+    on: date,
+    market: MarketRead | None = None,
+) -> None:
     """One message, the arithmetic then the model's read — or nothing at all.
 
     The same rule as the daily report: a date no engine has a bar for is a
@@ -3888,7 +3954,7 @@ def _notify_review(result: ReviewResult, packs: list[EnginePack], judged: Any, o
         )
         return
     try:
-        notifier.send(review_message(result, packs, judged))
+        notifier.send(close_digest_message(result, packs, judged, market))
     except TrdError as exc:
         err_console.print(f"[yellow]warning:[/yellow] notification failed: {exc}")
 

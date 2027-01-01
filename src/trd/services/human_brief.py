@@ -29,6 +29,7 @@ import random
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, computed_field
 
@@ -52,6 +53,9 @@ from trd.services.engine import (
 )
 from trd.services.off_hours import default_limit
 from trd.services.outcomes import excursion, resolution
+
+if TYPE_CHECKING:
+    from trd.services.market_read import MarketRead
 
 # --- thresholds. Module constants on purpose: a screen with a tuned threshold
 # --- is a model with extra steps, so each is stated once and measured as is.
@@ -795,6 +799,17 @@ class HumanBriefService:
     def _by_symbol(self, symbol: str, on: date | None) -> Series | None:
         instrument = self.engine.instruments.get_by_symbol(symbol)
         return self._series(instrument, on) if instrument is not None else None
+
+    # ------------------------------------------------------------ market read
+
+    def market_read(self, on: date | None) -> MarketRead:
+        """The market at the close on `on` (SB-2340), from stored bars only."""
+        from trd.services.market_read import market_read
+
+        names = [s for inst in self.engine.universe() if len(s := self._series(inst, on)) > 1]
+        spy = self._by_symbol(SPY, on)
+        vix = self._by_symbol(VIX, on)
+        return market_read(spy, vix, names, market_state(spy, vix, names))
 
     # ------------------------------------------------------------------ brief
 
